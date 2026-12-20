@@ -16,7 +16,7 @@ class TestAutoReplayTrainEval:
                 for _ in range(4):
                     model(x).sync()
             old = model.__dict__['_auto_graph_replay'].replay
-            assert old._capture is not None
+            assert old is not None and old._capture is not None
             model.train()
             assert old._capture is None
             model(x).sum().backward()
@@ -30,6 +30,27 @@ class TestAutoReplayTrainEval:
             release_auto_replay(model)
             model.train().eval()
             assert model.__dict__['_auto_graph_replay'].give_up
+
+    def test_positional_grad_call_retires_keyword_inference_capture(self, device):
+        class Scale(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        with jt.flag_scope(auto_graph_replay=1):
+            model = Scale().eval()
+            x = torch.ones(2, 4, device=device, requires_grad=True)
+            with torch.no_grad():
+                for _ in range(4):
+                    model(x=x).sync()
+            replay = model.__dict__['_auto_graph_replay'].replay
+            assert replay is not None and replay._capture is not None
+
+            # Stay in eval mode. Re-enabling gradients must release the graph
+            # even when the call switches to the positional fast path.
+            y = model(x)
+            assert replay._capture is None
+            y.sum().backward()
+            np.testing.assert_array_equal(x.grad.cpu().numpy(), np.full((2, 4), 2.))
 
 
 instantiate_device_type_tests(TestAutoReplayTrainEval, globals(), only_for=('cpu', 'cuda'))
