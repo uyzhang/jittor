@@ -196,7 +196,7 @@ def resolve_widen_f64_source(x):
     if exp_dst_prod not in ("unary", "clone"):
         return x
     if (not isinstance(orig, _NATIVE_VAR_CLS)
-            or tuple(orig.shape) != tuple(x.shape)
+            or orig.shape != x.shape
             or orig.placement_backend != x.placement_backend
             or orig.device_id != x.device_id
             or orig.placement_backend == 0
@@ -258,9 +258,12 @@ def _try_cuda_full_vector_norm(x, ord, keepdim=False, out_shape=None):
         _NATIVE_VAR_CLS = jt.Var
     if not isinstance(x, _NATIVE_VAR_CLS) or not jt.flags.use_cuda:
         return None
-    if x.placement_backend == 0 or getattr(x, "_is_meta", False):
+    if x.placement_backend == 0:
         return None
-    if not (jt.flags.no_grad or not x.requires_grad):
+    xd = x.__dict__
+    if xd and xd.get("_is_meta", False):
+        return None
+    if not (jt.flags.no_grad or x.is_stop_grad() or not x.requires_grad):
         return None
     dt_name = _jittor_dtype_name(x.dtype)
     if dt_name not in _MT_NORM_DTYPES:
@@ -289,6 +292,16 @@ def _try_cuda_full_vector_norm(x, ord, keepdim=False, out_shape=None):
             if target_shape:
                 res = res.reshape(target_shape)
             return res
+
+    if not x.is_finished and x.numel() == 1:
+        res = _native_ops.unary(src, "abs")
+        if out_is_f64 and _jittor_dtype_name(src.dtype) != "float64":
+            res = res.cast("float64")
+        if target_shape:
+            res = res.reshape(target_shape)
+        elif res.ndim > 0:
+            res = res.reshape(())
+        return res
 
     global _MT_L2_NORM
     mt = _MT_L2_NORM

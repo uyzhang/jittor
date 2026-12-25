@@ -178,6 +178,9 @@ def _advance_step_counters(param_steps, indices, prepared):
             param_steps[idx] = cur_step + 1
 
 
+_EAGER_CUDA_ADAMW = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+
+
 def _try_cuda_adamw_foreach_false(
     pg, grads, param_steps, lr, b0, b1, weight_decay, eps,
     writers_intact_fn, write_scope_fn, batch_update_fn, update_dtype_fn,
@@ -185,9 +188,9 @@ def _try_cuda_adamw_foreach_false(
     """Run zero-extra-memory CUDA AdamW for ``foreach=False`` (default ``fused=None``).
 
     Tries the precompiled C++ eager kernel directly when tensors are ready (syncing
-    pending multi-tensor inputs first); otherwise runs the in-place graph
-    ``FusedAdamwOp`` directly without invoking the ``optim.adamw_fused`` hook and
-    commits shared updates in one C++ call.
+    pending inputs first); otherwise runs the in-place graph ``FusedAdamwOp``
+    directly without invoking the ``optim.adamw_fused`` hook and commits shared
+    updates in one C++ call.
     """
     if not jt.flags.use_cuda:
         return False
@@ -207,43 +210,82 @@ def _try_cuda_adamw_foreach_false(
         get_dtype = _NATIVE_DTYPE_GETTER
     f32, f16, bf16 = _ALLOWED_NATIVE_DTYPES
     is_contig = _STORAGE_IS_CONTIGUOUS
-    dev0 = _effective_device(active[0][0])
-    if dev0 < 0 or jt.core.dispatch_context([active[0][0]])[0] != "cuda":
-        return False
     prepared = []
-    unfinished = []
+    unfinished_state = []
     for p, m, v, g, cur_step in active:
         dt = get_dtype(p)
         if (dt != f32 and dt != f16 and dt != bf16) or get_dtype(m) != dt or get_dtype(v) != dt or get_dtype(g) != dt:
             return False
         if not is_contig(p) or not is_contig(m) or not is_contig(v):
             return False
+        g_exec = g if is_contig(g) else g.contiguous()
+        if not p.is_finished:
+            unfinished_state.append(p)
+        if not m.is_finished:
+            unfinished_state.append(m)
+        if not v.is_finished:
+            unfinished_state.append(v)
+        prepared.append((p, m, v, g_exec, cur_step))
+    eager_adamw = _EAGER_CUDA_ADAMW
+    if eager_adamw is not None:
+        if unfinished_state:
+            jt.sync(unfinished_state, False, False)
+        # When an AdamStep has an exposed finished CPU scalar counter, pass it
+        # into C++ so the host scalar is updated in place without fill_() GPU sync.
+        eager_entries = None
+        has_cpu_counters = False
+        for idx, entry in zip(indices, prepared):
+            old = param_steps[idx]
+            cnt = getattr(old, "counter", None)
+            if (cnt is not None and isinstance(cnt, jt.Var)
+                    and cnt.is_finished and cnt.placement_backend == 0
+                    and cnt.numel() == 1 and getattr(old, "_capture_epoch", None) is None):
+                has_cpu_counters = True
+                break
+        if has_cpu_counters:
+            eager_entries = []
+            updated_direct = []
+            for idx, (p, m, v, g_exec, cur_step) in zip(indices, prepared):
+                old = param_steps[idx]
+                cnt = getattr(old, "counter", None)
+                if (cnt is not None and isinstance(cnt, jt.Var)
+                        and cnt.is_finished and cnt.placement_backend == 0
+                        and cnt.numel() == 1 and getattr(old, "_capture_epoch", None) is None):
+                    eager_entries.append((p, m, v, g_exec, (cur_step, cnt)))
+                    updated_direct.append(True)
+                else:
+                    eager_entries.append((p, m, v, g_exec, cur_step))
+                    updated_direct.append(False)
+            with jt.no_grad():
+                if eager_adamw(
+                    eager_entries, float(lr), float(b0), float(b1),
+                    float(weight_decay), float(eps),
+                ):
+                    for idx, direct, (_, _, _, _, cur_step) in zip(indices, updated_direct, prepared):
+                        old = param_steps[idx]
+                        if direct:
+                            old._value = cur_step + 1
+                        elif (getattr(old, "counter", 1) is None
+                                and getattr(old, "_capture_epoch", None) is None
+                                and type(getattr(old, "_value", None)) is int):
+                            old._value += 1
+                        else:
+                            param_steps[idx] = cur_step + 1
+                    return True
+        with jt.no_grad():
+            if eager_adamw(
+                prepared, float(lr), float(b0), float(b1),
+                float(weight_decay), float(eps),
+            ):
+                _advance_step_counters(param_steps, indices, prepared)
+                return True
+    dev0 = _effective_device(active[0][0])
+    if dev0 < 0 or jt.core.dispatch_context([active[0][0]])[0] != "cuda":
+        return False
+    for p, m, v, g, _ in active:
         if (_effective_device(p) != dev0 or _effective_device(m) != dev0
                 or _effective_device(v) != dev0 or _effective_device(g) != dev0):
             return False
-        g_exec = g if is_contig(g) else g.contiguous()
-        if not p.is_finished:
-            unfinished.append(p)
-        if not m.is_finished:
-            unfinished.append(m)
-        if not v.is_finished:
-            unfinished.append(v)
-        if not g_exec.is_finished:
-            unfinished.append(g_exec)
-        prepared.append((p, m, v, g_exec, cur_step))
-    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
-    if eager_adamw is not None:
-        if unfinished and len(prepared) > 1:
-            jt.sync(unfinished)
-            unfinished.clear()
-        if not unfinished:
-            with jt.no_grad():
-                if eager_adamw(
-                    prepared, float(lr), float(b0), float(b1),
-                    float(weight_decay), float(eps),
-                ):
-                    _advance_step_counters(param_steps, indices, prepared)
-                    return True
     updates = _cuda_fused_adamw_updates(
         prepared, float(lr), b0, b1, weight_decay, eps)
     with write_scope_fn():

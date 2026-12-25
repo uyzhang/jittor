@@ -1,5 +1,6 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "mem/allocator/sfrl_allocator.h"
+#include "ops/composite/tape_op.h"
 #include <algorithm>
 #ifdef IS_ROCM
 #include <hip/hip_runtime.h>
@@ -262,8 +263,151 @@ bool extract_pending_host_f32(Var* v, float& out_f32) {
 #endif
 
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+static bool forward_graph_is_pure_native_cuda(Var* root) {
+    if (!root || root->is_finished()) return true;
+    if (!runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || keep_graph || graph_capture_active() || state_capture_active()
+            || save_mem || profiler_enable || step_trace_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    static constexpr int kMaxVars = 512;
+    static constexpr int kMaxOps = 256;
+    vector<Var*> stack;
+    stack.reserve(64);
+    std::unordered_set<const Var*> seen_vars;
+    std::unordered_set<const Op*> seen_ops;
+    std::unordered_set<const Var*> builtin_code_vars;
+    stack.push_back(root);
+    seen_vars.insert(root);
+    auto op_allowed = [](Op* op, Var* out_v) -> bool {
+        const char* nm = op->name();
+        if (!nm) return false;
+        if (strcmp(nm, "binary") == 0 || strcmp(nm, "unary") == 0
+                || strcmp(nm, "reduce") == 0 || strcmp(nm, "broadcast_to") == 0
+                || strcmp(nm, "reindex") == 0 || strcmp(nm, "reindex_reduce") == 0
+                || strcmp(nm, "reshape") == 0 || strcmp(nm, "transpose") == 0
+                || strcmp(nm, "clone") == 0 || strcmp(nm, "matmul") == 0
+                || strcmp(nm, "cublas_matmul") == 0
+                || strcmp(nm, "cublas_batched_matmul") == 0
+                || strcmp(nm, "fast_loss") == 0 || strcmp(nm, "fast_gelu") == 0
+                || strcmp(nm, "fast_silu") == 0 || strcmp(nm, "fast_layer_norm") == 0
+                || strcmp(nm, "fast_rms_norm") == 0 || strcmp(nm, "fast_cat2") == 0
+                || strcmp(nm, "fast_cat_n") == 0 || strcmp(nm, "get_item") == 0
+                || strcmp(nm, "concat") == 0 || strcmp(nm, "tape") == 0
+                || strcmp(nm, "cudnn_conv") == 0
+                || strcmp(nm, "cudnn_conv3d") == 0)
+            return true;
+        if (strcmp(nm, "array") == 0 && out_v && out_v->num == 1)
+            return true;
+        return false;
+    };
+    auto is_builtin_backend_tapes = [](Op* op) -> bool {
+        auto* top = dynamic_cast<Tapes*>(op);
+        if (!top || !top->callback.python_callable) return false;
+        PyObject* cb = reinterpret_cast<PyObject*>(top->callback.python_callable);
+        if (!PyMethod_Check(cb)) return false;
+        PyObject* self_obj = PyMethod_GET_SELF(cb);
+        if (!self_obj) return false;
+        PyObjHolder mod(PyObject_GetAttrString(
+            reinterpret_cast<PyObject*>(Py_TYPE(self_obj)), "__module__"));
+        if (!mod.obj) {
+            PyErr_Clear();
+            return false;
+        }
+        if (!PyUnicode_Check(mod.obj)) return false;
+        const char* mstr = PyUnicode_AsUTF8(mod.obj);
+        if (!mstr) {
+            PyErr_Clear();
+            return false;
+        }
+        return strncmp(mstr, "jittor.backends.", 16) == 0;
+    };
+    while (!stack.empty()) {
+        Var* v = stack.back();
+        stack.pop_back();
+        if (!v || v->is_finished()) continue;
+        if (v->is_meta || v->flag(VarFlags::_kept) || v->flag(VarFlags::_execution_failed))
+            return false;
+        Op* op = v->input();
+        if (!op || op_has_control_deps(op))
+            return false;
+        const char* nm = op->name();
+        if (!nm) return false;
+        // 1-element scalar ArrayOp constants (e.g. loss / accum_steps) are host-placed
+        // and fused on GPU; they have no graph inputs.
+        if (strcmp(nm, "array") == 0 && v->num == 1) {
+            seen_ops.insert(op);
+            continue;
+        }
+        // Built-in jittor.backends.* jt.Function wrappers (e.g. GeluTrainingCUDA)
+        // emit pure Jittor graph ops and hold a Tapes marker Var with default placement.
+        // External / user torch.autograd.Function callbacks (3DGS, fused-ssim, Triton)
+        // have modules outside jittor.backends.* and must keep the pre-backward forward sync.
+        if (strcmp(nm, "tapes") == 0) {
+            if (!is_builtin_backend_tapes(op)) return false;
+        } else if (strcmp(nm, "code") == 0) {
+            if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+                return false;
+            if (builtin_code_vars.count(v) == 0)
+                return false;
+        } else {
+            if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+                return false;
+            if (!op_allowed(op, v))
+                return false;
+            if (strcmp(nm, "tape") == 0 && op->_inputs.size() >= 2) {
+                Var* body_v = nullptr;
+                bool has_builtin_tapes = false;
+                for (Var* iv : op->inputs()) {
+                    if (!body_v) {
+                        body_v = iv;
+                    } else if (iv && iv->input() && strcmp(iv->input()->name(), "tapes") == 0
+                            && is_builtin_backend_tapes(iv->input())) {
+                        has_builtin_tapes = true;
+                    }
+                }
+                if (has_builtin_tapes && body_v) {
+                    builtin_code_vars.insert(body_v);
+                }
+            }
+        }
+        if (seen_ops.insert(op).second) {
+            if (static_cast<int>(seen_ops.size()) > kMaxOps) return false;
+            for (Var* iv : op->inputs()) {
+                if (!iv) continue;
+                if (iv->is_finished()) {
+                    if (iv->is_meta || iv->flag(VarFlags::_execution_failed)) return false;
+                    if (iv->num > 1 && (!iv->allocator || !iv->allocator->is_cuda())) return false;
+                    continue;
+                }
+                if (seen_vars.insert(iv).second) {
+                    if (static_cast<int>(seen_vars.size()) > kMaxVars) return false;
+                    stack.push_back(iv);
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 PyObject* grad_optional_prepare(VarHolder* loss,
     const vector<VarHolder*>& targets, bool retain_graph, bool create_graph) {
+    if (loss && loss->var && !loss->var->is_finished() && !loss->var->is_meta
+            && !graph_capture_active() && !state_capture_active()) {
+        bool need_fwd_sync = retain_graph || create_graph;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        if (!need_fwd_sync) {
+            need_fwd_sync = !forward_graph_is_pure_native_cuda(loss->var);
+        }
+#else
+        need_fwd_sync = true;
+#endif
+        if (need_fwd_sync) {
+            loss->sync(false, false);
+        }
+    }
     loss->observe_alias_history();
     vector<Var*> inputs;
     inputs.reserve(targets.size());
@@ -441,17 +585,64 @@ PyObject* try_optimizer_shape_changes(PyObject* params, PyObject* moments,
 namespace {
 bool optimizer_string_keys(PyObject* dict) {
     if (!PyDict_CheckExact(dict)) return false;
+#if PY_VERSION_HEX >= 0x03060000 && PY_VERSION_HEX < 0x030C0000
+    // PEP 509 guarantees ma_version_tag is globally unique across all dict
+    // instances and bumped on every mutation; under the GIL a tiny ring cache
+    // turns repeated scans of builtins/globals/type dicts into O(1) hits.
+    const uint64_t ver = reinterpret_cast<PyDictObject*>(dict)->ma_version_tag;
+    static constexpr int kCacheSize = 32;
+    struct DictVerEntry { PyObject* dict; uint64_t ver; };
+    static DictVerEntry cache[kCacheSize] = {};
+    static int next_slot = 0;
+    if (ver != 0) {
+        for (int i = 0; i < kCacheSize; ++i) {
+            if (cache[i].ver == ver && cache[i].dict == dict) return true;
+        }
+    }
+#endif
     Py_ssize_t position = 0;
     PyObject *key, *value;
     while (PyDict_Next(dict, &position, &key, &value))
         if (!PyUnicode_CheckExact(key)) return false;
+#if PY_VERSION_HEX >= 0x03060000 && PY_VERSION_HEX < 0x030C0000
+    if (ver != 0) {
+        for (int i = 0; i < kCacheSize; ++i) {
+            if (cache[i].dict == dict) {
+                cache[i].ver = ver;
+                return true;
+            }
+        }
+        cache[next_slot] = {dict, ver};
+        next_slot = (next_slot + 1) & (kCacheSize - 1);
+    }
+#endif
     return true;
 }
 
+PyObject* intern_cstr_key(const char* name) {
+    static constexpr int kMaxKeys = 64;
+    struct KeyEntry { const char* ptr; PyObject* obj; };
+    static KeyEntry entries[kMaxKeys] = {};
+    static int count = 0;
+    for (int i = 0; i < count; ++i) {
+        if (entries[i].ptr == name) return entries[i].obj;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(entries[i].ptr, name) == 0) return entries[i].obj;
+    }
+    PyObject* obj = PyUnicode_InternFromString(name);
+    if (!obj) return nullptr;
+    if (count < kMaxKeys) {
+        entries[count++] = {name, obj};
+        return obj;
+    }
+    Py_DECREF(obj);
+    return nullptr;
+}
+
 PyObject* optimizer_type_field(PyObject* type, const char* name) {
-    PyObjHolder key;
-    key.obj = PyUnicode_FromString(name);
-    return key.obj ? _PyType_Lookup((PyTypeObject*)type, key.obj) : nullptr;
+    PyObject* key = intern_cstr_key(name);
+    return key ? _PyType_Lookup((PyTypeObject*)type, key) : nullptr;
 }
 
 bool optimizer_function_code(PyObject* function, PyObject* code) {
@@ -465,7 +656,8 @@ bool optimizer_function_bindings(PyObject* function, PyObject* expected) {
     if (!optimizer_string_keys(globals)) return false;
     PyObjHolder builtins;
 #if PY_VERSION_HEX >= 0x030A0000
-    builtins.obj = PyObject_GetAttrString(function, "__builtins__");
+    static PyObject* k_builtins = PyUnicode_InternFromString("__builtins__");
+    builtins.obj = k_builtins ? PyObject_GetAttr(function, k_builtins) : nullptr;
     if (!builtins.obj) return false;
 #else
     // Older interpreters have no function.__builtins__; their normal Python
@@ -518,8 +710,10 @@ bool optimizer_adam_protocol(PyObject* protocol, PyObject* types) {
             || optimizer_type_field(step_type, "_value")
             || optimizer_type_field(step_type, "_capture_epoch")) return false;
     PyObjHolder getter, setter;
-    getter.obj = PyObject_GetAttrString(property, "fget");
-    setter.obj = PyObject_GetAttrString(property, "fset");
+    static PyObject* k_fget = PyUnicode_InternFromString("fget");
+    static PyObject* k_fset = PyUnicode_InternFromString("fset");
+    getter.obj = k_fget ? PyObject_GetAttr(property, k_fget) : nullptr;
+    setter.obj = k_fset ? PyObject_GetAttr(property, k_fset) : nullptr;
     if (getter.obj != PyTuple_GET_ITEM(property_contract, 1)
             || setter.obj != PyTuple_GET_ITEM(property_contract, 3)
             || !optimizer_function_code(getter.obj, PyTuple_GET_ITEM(property_contract, 2))
@@ -587,6 +781,8 @@ PyObject* optimizer_adam_counter(PyObject* value, PyObject* step_type,
 }
 }
 
+static bool is_plain_or_tracked_param_list(PyObject* obj);
+
 PyObject* try_optimizer_adam_entries(PyObject* group, PyObject* gradients,
     PyObject* steps, PyObject* types, PyObject* protocol, bool advance) {
     if (!runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
@@ -622,7 +818,7 @@ PyObject* try_optimizer_adam_entries(PyObject* group, PyObject* gradients,
     moments = PyDict_GetItemString(group, "m");
     variances = PyDict_GetItemString(group, "values");
     if (!params || !moments || !variances
-            || (!PyList_CheckExact(params) && !PyTuple_CheckExact(params))
+            || (!is_plain_or_tracked_param_list(params) && !PyTuple_CheckExact(params))
             || !PyList_CheckExact(moments) || !PyList_CheckExact(variances)
             || (PyTuple_CheckExact(params) ? PyTuple_GET_SIZE(params) : PyList_GET_SIZE(params)) != count
             || PyList_GET_SIZE(gradients) != count || PyList_GET_SIZE(moments) != count
@@ -725,8 +921,10 @@ bool gradient_publication_protocol(PyObject* types, PyObject* protocol) {
         auto* descriptor = optimizer_type_field(type, "_torch_grad");
         if (!descriptor) continue;
         if (Py_TYPE(descriptor) != &PyProperty_Type) return false;
-        PyObjHolder get(PyObject_GetAttrString(descriptor, "fget"));
-        PyObjHolder set(PyObject_GetAttrString(descriptor, "fset"));
+        static PyObject* k_fget2 = PyUnicode_InternFromString("fget");
+        static PyObject* k_fset2 = PyUnicode_InternFromString("fset");
+        PyObjHolder get(k_fget2 ? PyObject_GetAttr(descriptor, k_fget2) : nullptr);
+        PyObjHolder set(k_fset2 ? PyObject_GetAttr(descriptor, k_fset2) : nullptr);
         if (!get.obj || !set.obj
                 || !gradient_property_function(get.obj, PyTuple_GET_ITEM(protocol, 2),
                     PyTuple_GET_ITEM(protocol, 3), protocol)
@@ -861,6 +1059,18 @@ PyObject* try_optimizer_writers(PyObject* targets, PyObject* writer, PyObject* p
     Py_RETURN_TRUE;
 }
 
+static bool is_plain_or_tracked_param_list(PyObject* obj) {
+    if (PyList_CheckExact(obj)) return true;
+    if (!PyList_Check(obj)) return false;
+    PyTypeObject* tp = Py_TYPE(obj);
+    static PyObject* list_getitem = optimizer_type_field((PyObject*)&PyList_Type, "__getitem__");
+    static PyObject* list_len = optimizer_type_field((PyObject*)&PyList_Type, "__len__");
+    static PyObject* list_iter = optimizer_type_field((PyObject*)&PyList_Type, "__iter__");
+    return optimizer_type_field((PyObject*)tp, "__getitem__") == list_getitem
+        && optimizer_type_field((PyObject*)tp, "__len__") == list_len
+        && optimizer_type_field((PyObject*)tp, "__iter__") == list_iter;
+}
+
 bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
     PyObject* filled, PyObject* types, PyObject* metadata_protocol,
     PyObject* state_protocol) {
@@ -882,20 +1092,35 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
     PyObject *key, *value;
     while (PyDict_Next(gradients, &position, &key, &value))
         if (!PyLong_CheckExact(key)) return false;
-    struct Row { PyObject *parameter, *gradient, *state, *slots, *key; Py_ssize_t index; };
+    struct Row {
+        PyObject *parameter, *gradient, *state, *slots, *key, *existing;
+        Py_ssize_t index;
+        int dt_id;
+    };
     vector<Row> rows;
     std::unordered_set<PyObject*> seen;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    const bool cuda_accum_env_ok = !keep_graph && !state_capture_active()
+        && !save_mem && !profiler_enable && !step_trace_active()
+        && accelerator_backend_id() == BackendId::Cuda
+        && async_exec_inflight.load(std::memory_order_acquire) == 0;
+    int accum_dev_id = -1;
+    vector<Var*> accum_written_vars;
+    struct GradSpan { uintptr_t lo, hi; };
+    vector<GradSpan> accum_written_spans;
+    vector<GradSpan> accum_src_spans;
+#endif
     for (Py_ssize_t j = 0; j < PyList_GET_SIZE(groups); ++j) {
         auto* group = PyList_GET_ITEM(groups, j);
         if (!optimizer_string_keys(group)) return false;
         auto* params = PyDict_GetItem(group, k_params);
         auto* slots = PyDict_GetItem(group, k_grads);
-        if (!params || !PyList_CheckExact(params) || !slots || !PyList_CheckExact(slots)
+        if (!params || !is_plain_or_tracked_param_list(params)
+                || !slots || !PyList_CheckExact(slots)
                 || PyList_GET_SIZE(params) != PyList_GET_SIZE(slots)) return false;
         for (Py_ssize_t i = 0; i < PyList_GET_SIZE(params); ++i) {
             auto* p = PyList_GET_ITEM(params, i);
             if (!canonical_optimizer_holder(p, types) || !seen.insert(p).second
-                    || PyList_GET_ITEM(slots, i) != Py_None
                     || !optimizer_type_field((PyObject*)Py_TYPE(p), "_torch_grad")) return false;
             auto* holder = GET_RAW_PTR(VarHolder, p);
             if (holder->view || !holder->get_requires_grad()) return false;
@@ -919,11 +1144,137 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
                 PyErr_Clear();
                 return false;
             }
-            if (previous.obj != Py_None) return false;
-            rows.push_back({p, g, state, slots, identity.obj, i});
+            PyObject* slot_item = PyList_GET_ITEM(slots, i);
+            if (slot_item == Py_None && previous.obj == Py_None) {
+                rows.push_back({p, g, state, slots, identity.obj, nullptr, i, -1});
+                continue;
+            }
+#if defined(IS_CUDA) && !defined(IS_COREX)
+            if (cuda_accum_env_ok && slot_item != Py_None && slot_item == previous.obj
+                    && canonical_optimizer_holder(slot_item, types)
+                    && !has_blocking_torch_wrapper_state(slot_item, true)) {
+                auto* eh = GET_RAW_PTR(VarHolder, slot_item);
+                Var* ev = eh->var;
+                Var* gv = gradient->var;
+                if (!ev || !gv || eh->view || eh->views || eh->get_requires_grad()
+                        || !ev->is_finished() || !gv->is_finished()
+                        || !ev->mem_ptr || !gv->mem_ptr
+                        || !ev->allocator || !ev->allocator->is_cuda()
+                        || !gv->allocator || !gv->allocator->is_cuda()
+                        || !ev->is_contiguous() || !gv->is_contiguous()
+                        || ev->flag(VarFlags::_kept) || ev->flag(VarFlags::_execution_failed)
+                        || gv->flag(VarFlags::_kept) || gv->flag(VarFlags::_execution_failed)
+                        || ev->shape != gv->shape || ev->dtype() != gv->dtype()
+                        || ev->num <= 0 || ev->capture_owners
+                        || !ev->_outputs.empty()
+                        || (ev->input() && !ev->input()->saved_storage_versions.empty()))
+                    return false;
+                const NanoString dt = ev->dtype();
+                int dt_id = -1;
+                if (dt == ns_float32) dt_id = 0;
+                else if (dt == ns_float16) dt_id = 1;
+                else if (dt == ns_bfloat16) dt_id = 2;
+                else return false;
+                const int ed = ev->device_id < 0
+                    ? allocation_device(ev->allocator).index : ev->device_id;
+                const int gd = gv->device_id < 0
+                    ? allocation_device(gv->allocator).index : gv->device_id;
+                if (ed < 0 || ed >= 64 || ed != gd) return false;
+                if (accum_dev_id < 0) accum_dev_id = ed;
+                else if (accum_dev_id != ed) return false;
+                // Check share ring for overlapping aliases/readers.
+                if (ev->share_next) {
+                    const uintptr_t elo = reinterpret_cast<uintptr_t>(ev->mem_ptr);
+                    const uintptr_t ehi = elo + static_cast<size_t>(ev->size);
+                    std::lock_guard<std::mutex> guard(share_ring_mutex());
+                    for (Var* m = ev->share_next; m != ev; m = m->share_next) {
+                        bool ov = false;
+                        if (m->mem_ptr && m->allocator == ev->allocator
+                                && m->allocation == ev->allocation) {
+                            const uintptr_t mlo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                            const size_t mspan = static_cast<size_t>(m->storage_span_bytes());
+                            const uintptr_t mhi = mlo + mspan;
+                            ov = (mspan == 0) || !(mhi <= elo || ehi <= mlo);
+                        }
+                        if (!ov) continue;
+                        if (m->capture_owners || !m->_outputs.empty()
+                                || (m->input() && !m->input()->saved_storage_versions.empty()))
+                            return false;
+                        accum_written_vars.push_back(m);
+                    }
+                }
+                accum_written_vars.push_back(ev);
+                const uintptr_t elo = reinterpret_cast<uintptr_t>(ev->mem_ptr);
+                const uintptr_t glo = reinterpret_cast<uintptr_t>(gv->mem_ptr);
+                const size_t nbytes = static_cast<size_t>(ev->size);
+                accum_written_spans.push_back({elo, elo + nbytes});
+                accum_src_spans.push_back({glo, glo + nbytes});
+                rows.push_back({p, g, state, slots, identity.obj, slot_item, i, dt_id});
+                continue;
+            }
+#endif
+            return false;
         }
     }
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!accum_written_spans.empty()) {
+        if (accum_written_spans.size() > 1) {
+            std::sort(accum_written_spans.begin(), accum_written_spans.end(),
+                      [](const GradSpan& a, const GradSpan& b) { return a.lo < b.lo; });
+            for (size_t i = 1; i < accum_written_spans.size(); ++i) {
+                if (accum_written_spans[i - 1].hi > accum_written_spans[i].lo) return false;
+            }
+        }
+        for (const auto& s : accum_src_spans) {
+            auto it = std::lower_bound(
+                accum_written_spans.begin(), accum_written_spans.end(), s.lo,
+                [](const GradSpan& w, uintptr_t x) { return w.hi <= x; });
+            if (it != accum_written_spans.end() && it->lo < s.hi) return false;
+        }
+        {
+            FastEagerCudaScope scope(accum_dev_id, true);
+            if (!saved_storage_readers(accum_written_vars).empty())
+                return false;
+            for (const auto& row : rows) {
+                if (!row.existing) continue;
+                Var* ev = GET_RAW_PTR(VarHolder, row.existing)->var;
+                Var* gv = GET_RAW_PTR(VarHolder, row.gradient)->var;
+                cuda_fast_inplace_tensor(
+                    FastInplaceOp::Add, ev->mem_ptr, gv->mem_ptr,
+                    1.0, 0, ev->num, row.dt_id);
+            }
+        }
+        for (const auto& row : rows) {
+            if (!row.existing) continue;
+            auto* eh = GET_RAW_PTR(VarHolder, row.existing);
+            eh->record_inplace_write();
+            Var* ev = eh->var;
+            if (ev && ev->share_next) {
+                auto ver = ev->peek_storage_version();
+                std::lock_guard<std::mutex> guard(share_ring_mutex());
+                for (Var* m = ev->share_next; m != ev; m = m->share_next) {
+                    if (!m) continue;
+                    auto peer = m->peek_storage_version();
+                    if (peer && peer != ver)
+                        peer->externally_visible.store(true, std::memory_order_relaxed);
+                }
+            }
+            PyObject** dp = _PyObject_GetDictPtr(row.existing);
+            PyObject* dd = dp ? *dp : nullptr;
+            if (dd && PyDict_CheckExact(dd)) {
+                static PyObject* k_widen = PyUnicode_InternFromString("_jt_widen_f64_src");
+                if (PyDict_GetItem(dd, k_widen) != nullptr) {
+                    PyDict_DelItem(dd, k_widen);
+                    PyErr_Clear();
+                }
+            }
+            if (PySet_Add(filled, row.key) < 0)
+                throw std::runtime_error("could not record accumulated gradient");
+        }
+    }
+#endif
     for (const auto& row : rows) {
+        if (row.existing) continue;
         // stop_grad also resets alias/first-order policy on an already stopped
         // gradient. Keep that operation rather than assuming it is a no-op.
         GET_RAW_PTR(VarHolder, row.gradient)->stop_grad();
@@ -1431,6 +1782,10 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         size_t bytes;
         int64_t step;
         int dtype_id;
+        VarHolder* ch;
+        PyObject* c_obj;
+        void* c_ptr;
+        bool c_is_f64;
     };
 
     // Snapshot references so GIL-free executor locks never observe mutated lists.
@@ -1479,6 +1834,11 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         PyObject* v_obj = PyTuple_GET_ITEM(item, 2);
         PyObject* g_obj = PyTuple_GET_ITEM(item, 3);
         PyObject* s_obj = PyTuple_GET_ITEM(item, 4);
+        PyObject* c_obj = nullptr;
+        if (PyTuple_CheckExact(s_obj) && PyTuple_GET_SIZE(s_obj) == 2) {
+            c_obj = PyTuple_GET_ITEM(s_obj, 1);
+            s_obj = PyTuple_GET_ITEM(s_obj, 0);
+        }
         if (!PyObject_TypeCheck(p_obj, &PyjtVarHolder.ht_type)
                 || !PyObject_TypeCheck(m_obj, &PyjtVarHolder.ht_type)
                 || !PyObject_TypeCheck(v_obj, &PyjtVarHolder.ht_type)
@@ -1490,6 +1850,30 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         if (overflow || (step_val == -1 && PyErr_Occurred()) || step_val < 0) {
             PyErr_Clear();
             return false;
+        }
+        VarHolder* ch = nullptr;
+        void* c_ptr = nullptr;
+        bool c_is_f64 = false;
+        if (c_obj != nullptr) {
+            if (!is_plain_frontend_var(c_obj) || has_blocking_torch_wrapper_state(c_obj))
+                return false;
+            ch = GET_RAW_PTR(VarHolder, c_obj);
+            Var* cv = ch->var;
+            if (!cv || ch->get_requires_grad() || !holder_views_are_physical(ch)
+                    || !cv->is_finished() || cv->flag(VarFlags::_kept)
+                    || cv->flag(VarFlags::_execution_failed) || cv->is_meta
+                    || cv->num != 1 || !cv->is_contiguous()
+                    || !cv->mem_ptr || !cv->allocator || cv->allocator->is_cuda())
+                return false;
+            const NanoString cdt = cv->dtype();
+            if (cdt == ns_float32) c_is_f64 = false;
+            else if (cdt == ns_float64) c_is_f64 = true;
+            else return false;
+            if (!check_cuda_writable_share_ring(cv, written_vars)) return false;
+            written_vars.push_back(cv);
+            auto c_lo = reinterpret_cast<uintptr_t>(cv->mem_ptr);
+            written_spans.push_back({c_lo, c_lo + static_cast<size_t>(cv->size)});
+            c_ptr = cv->mem_ptr;
         }
         auto* ph = GET_RAW_PTR(VarHolder, p_obj);
         auto* mh = GET_RAW_PTR(VarHolder, m_obj);
@@ -1558,7 +1942,8 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         }
         parsed.push_back(Entry{
             ph, mh, vh, pv->mem_ptr, mv->mem_ptr, vv->mem_ptr, gv->mem_ptr,
-            pv->num, elem_bytes, static_cast<int64_t>(step_val), dtype_id
+            pv->num, elem_bytes, static_cast<int64_t>(step_val), dtype_id,
+            ch, c_obj, c_ptr, c_is_f64
         });
     }
 
@@ -1582,10 +1967,19 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         // Every active tensor was zero-sized: nothing to launch on GPU, but
         // still enforce the primary-CUDA-context contract before bumping versions.
         if (!parsed.empty()) cuda_assert_primary_context(-1);
+        if (!written_vars.empty() && !saved_storage_readers(written_vars).empty())
+            return false;
         for (const auto& e : parsed) {
             e.ph->record_inplace_write();
             e.mh->record_inplace_write();
             e.vh->record_inplace_write();
+            if (e.ch && e.c_ptr) {
+                const double next_step = static_cast<double>(e.step + 1);
+                if (e.c_is_f64) *static_cast<double*>(e.c_ptr) = next_step;
+                else *static_cast<float*>(e.c_ptr) = static_cast<float>(next_step);
+                e.ch->record_inplace_write();
+                invalidate_cuda_share_ring_peers(e.ch->var);
+            }
         }
         return true;
     }
@@ -1638,6 +2032,24 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         invalidate_cuda_share_ring_peers(e.ph->var);
         invalidate_cuda_share_ring_peers(e.mh->var);
         invalidate_cuda_share_ring_peers(e.vh->var);
+        if (e.ch && e.c_ptr) {
+            const double next_step = static_cast<double>(e.step + 1);
+            if (e.c_is_f64) *static_cast<double*>(e.c_ptr) = next_step;
+            else *static_cast<float*>(e.c_ptr) = static_cast<float>(next_step);
+            e.ch->record_inplace_write();
+            invalidate_cuda_share_ring_peers(e.ch->var);
+            if (e.c_obj) {
+                PyObject** dict_ptr = _PyObject_GetDictPtr(e.c_obj);
+                PyObject* cdict = dict_ptr ? *dict_ptr : nullptr;
+                if (cdict && PyDict_CheckExact(cdict)) {
+                    static PyObject* k_widen = PyUnicode_InternFromString("_jt_widen_f64_src");
+                    if (PyDict_GetItem(cdict, k_widen) != nullptr) {
+                        PyDict_DelItem(cdict, k_widen);
+                        PyErr_Clear();
+                    }
+                }
+            }
+        }
     }
     return true;
 #else
@@ -1645,6 +2057,10 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
     return false;
 #endif
 }
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+extern bool try_cuda_eager_eval_scalar_dag_to_var(Var* root, VarPtr& out_var);
+#endif
 
 PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
                                         double eps, PyObject* result_type, double order) {
@@ -1660,31 +2076,34 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     const Py_ssize_t n = PyList_GET_SIZE(grads_obj);
     if (n <= 0) Py_RETURN_NONE;
 
-    PyObjHolder grads_tuple(PyList_AsTuple(grads_obj));
-    if (!grads_tuple.obj) {
-        PyErr_Clear();
-        Py_RETURN_NONE;
-    }
-
     const bool no_grad_mode = runtime_flag_no_grad();
 
     // Read-only eager norm mode (eps < 0): used by vector_norm / _foreach_norm
     // to run cuda_fast_multi_tensor_norm directly on already-finished CUDA
     // tensors (including .data / .detach() / contiguous views) without building
     // lazy graph ops or mutating inputs. eps <= -1.5 forces float64 output.
+    // No Python callbacks execute in this branch, so direct PyList_GET_ITEM
+    // and small stack arrays avoid tuple/vector heap allocations for n <= 16.
     if (eps < 0.0) {
         const bool force_f64 = (eps <= -1.5);
-        vector<const void*> const_ptrs;
-        vector<int64_t> numels;
-        vector<uint8_t> dtypes;
-        const_ptrs.reserve(static_cast<size_t>(n));
-        numels.reserve(static_cast<size_t>(n));
-        dtypes.reserve(static_cast<size_t>(n));
+        const void* stack_ptrs[16];
+        int64_t stack_numels[16];
+        uint8_t stack_dtypes[16];
+        vector<const void*> heap_ptrs;
+        vector<int64_t> heap_numels;
+        vector<uint8_t> heap_dtypes;
+        const bool use_stack = (n <= 16);
+        if (!use_stack) {
+            heap_ptrs.reserve(static_cast<size_t>(n));
+            heap_numels.reserve(static_cast<size_t>(n));
+            heap_dtypes.reserve(static_cast<size_t>(n));
+        }
         bool has_f32 = false, has_f16 = false, has_bf16 = false, has_f64 = false;
         int dev_id = -1;
         int active = 0;
+        VarPtr eager_scalar_tmp;
         for (Py_ssize_t i = 0; i < n; ++i) {
-            PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
+            PyObject* g_obj = PyList_GET_ITEM(grads_obj, i);
             if (!is_plain_frontend_var(g_obj) || has_blocking_torch_wrapper_state(g_obj, true))
                 Py_RETURN_NONE;
             auto* gh = GET_RAW_PTR(VarHolder, g_obj);
@@ -1704,32 +2123,63 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 
             const void* ptr = nullptr;
             int d = -1;
-            if (!resolve_finished_cuda_norm_src(gv, ptr, d)) Py_RETURN_NONE;
+            if (!resolve_finished_cuda_norm_src(gv, ptr, d)) {
+                if (n == 1 && !gv->is_finished() && gv->num == 1
+                        && gv->dtype() == ns_float32 && gv->is_contiguous()
+                        && try_cuda_eager_eval_scalar_dag_to_var(gv, eager_scalar_tmp)
+                        && eager_scalar_tmp.ptr && eager_scalar_tmp->is_finished()
+                        && eager_scalar_tmp->mem_ptr && eager_scalar_tmp->allocator
+                        && eager_scalar_tmp->allocator->is_cuda()) {
+                    ptr = eager_scalar_tmp->mem_ptr;
+                    d = eager_scalar_tmp->device_id < 0
+                        ? allocation_device(eager_scalar_tmp->allocator).index
+                        : eager_scalar_tmp->device_id;
+                } else {
+                    Py_RETURN_NONE;
+                }
+            }
             if (gv->num > 0) {
                 if (d < 0) Py_RETURN_NONE;
                 if (dev_id < 0) dev_id = d;
                 else if (dev_id != d) Py_RETURN_NONE;
                 ++active;
             }
-            const_ptrs.push_back(ptr);
-            numels.push_back(gv->num);
-            dtypes.push_back(dt_id);
+            if (use_stack) {
+                stack_ptrs[i] = ptr;
+                stack_numels[i] = gv->num;
+                stack_dtypes[i] = dt_id;
+            } else {
+                heap_ptrs.push_back(ptr);
+                heap_numels.push_back(gv->num);
+                heap_dtypes.push_back(dt_id);
+            }
         }
         if (dev_id < 0 || active == 0) Py_RETURN_NONE;
         const bool out_is_f64 = force_f64 || has_f64;
         const int out_kind = (!out_is_f64 && !has_f32 && has_f16 && !has_bf16) ? 1
             : ((!out_is_f64 && !has_f32 && !has_f16 && has_bf16) ? 2 : 0);
+        const void* const* ptrs_data = use_stack ? stack_ptrs : heap_ptrs.data();
+        const int64_t* numels_data = use_stack ? stack_numels : heap_numels.data();
+        const uint8_t* dtypes_data = use_stack ? stack_dtypes : heap_dtypes.data();
         VarPtr total_norm;
         {
             FastEagerCudaScope scope(dev_id, true);
             total_norm = alloc_cuda_var(NanoVector(), out_is_f64 ? ns_float64 : ns_float32, dev_id, true);
-            const int chunks = std::max(1, (active + 63) / 64);
-            const size_t elem_sz = out_is_f64 ? sizeof(double) : sizeof(float);
-            Device dev{BackendId::Cuda, dev_id};
-            Allocation scratch(get_allocator(dev, true), static_cast<size_t>(chunks) * 512 * elem_sz);
-            cuda_fast_multi_tensor_norm(
-                const_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(const_ptrs.size()),
-                total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, order == 2 ? 1 : 0, order);
+            if (n == 1 && numels_data[0] == 1 && !out_is_f64 && dtypes_data[0] == 0) {
+                cuda_fast_unary_f32(
+                    FastUnaryOp::Abs,
+                    static_cast<const float*>(ptrs_data[0]),
+                    static_cast<float*>(total_norm->mem_ptr),
+                    1, 0.0f, 0.0f, 0);
+            } else {
+                const int chunks = std::max(1, (active + 63) / 64);
+                const size_t elem_sz = out_is_f64 ? sizeof(double) : sizeof(float);
+                Device dev{BackendId::Cuda, dev_id};
+                Allocation scratch(get_allocator(dev, true), static_cast<size_t>(chunks) * 512 * elem_sz);
+                cuda_fast_multi_tensor_norm(
+                    ptrs_data, numels_data, dtypes_data, static_cast<int>(n),
+                    total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, order == 2 ? 1 : 0, order);
+            }
         }
         PyObjHolder norm_py(make_py_var_typed(
             reinterpret_cast<PyTypeObject*>(result_type), move(total_norm), false));
@@ -1737,6 +2187,12 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         PyObjHolder kind_py(PyLong_FromLong(out_kind));
         if (!kind_py.obj) return nullptr;
         return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
+    }
+
+    PyObjHolder grads_tuple(PyList_AsTuple(grads_obj));
+    if (!grads_tuple.obj) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
     }
 
     // Phase 1: pre-validate and collect any pending contiguous CUDA grads so

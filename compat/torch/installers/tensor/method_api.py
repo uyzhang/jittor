@@ -6,6 +6,7 @@ import contextlib
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
 from ...context import get_install_context
+from ...tensor_object_state import TensorObjectState as _TensorObjectState
 from ...tensor_layout import (
     CHANNELS_LAST_3D, copy_channels_last_3d, is_channels_last_3d, suggests_channels_last_3d,
 )
@@ -35,6 +36,10 @@ from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
 from jittor._runtime import step_capture as _step_capture
 _CUDA_FAST_COPY = getattr(_owner.jt.core, "_cuda_fast_copy", None)
 _CUDA_FAST_EMPTY = getattr(_owner.jt.core, "_cuda_fast_empty", None)
+_CUDA_FAST_ZEROS = (
+    None if _owner.jt.compiler.has_rocm
+    else getattr(_owner.jt.core, "_cuda_fast_zeros", None)
+)
 _PIN_HOST_TENSOR = getattr(_owner.jt.core, "_pin_host_tensor", None)
 _IS_PINNED_HOST_VAR = getattr(_owner.jt.core, "_is_pinned_host_var", None)
 _CUDA_FAST_INPLACE_ADD = getattr(_owner.jt.core, "_cuda_fast_inplace_add", None)
@@ -1051,6 +1056,37 @@ def _new_ones(self, *size, dtype=None, device=None, requires_grad=False, **kw):
 
 def _new_zeros(self, *size, dtype=None, device=None, requires_grad=False, **kw):
     dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
+    if (_CUDA_FAST_ZEROS is not None and _owner.jt.flags.use_cuda and not requires_grad
+            and (not kw or (len(kw) == 1 and "size" in kw))
+            and not getattr(self, "_is_meta", False)
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and not _step_capture.active()
+            and not _owner.jt.flags.keep_graph
+            and not _owner.jt.core.graph_capture_active()):
+        dev_id = None
+        if device is None:
+            if self.placement_backend == 1 and self.location() != "cpu":
+                dev_id = int(self.device_id)
+                if dev_id < 0:
+                    dev_id = -1
+        elif isinstance(device, _owner.device):
+            if device.type == "cuda":
+                dev_id = -1 if device.index is None else int(device.index)
+        elif type(device) is str:
+            if device == "cuda":
+                dev_id = -1
+            elif device.startswith("cuda:"):
+                idx_s = device[5:]
+                if idx_s.isdigit():
+                    dev_id = int(idx_s)
+        if dev_id is not None:
+            shp = _norm_size(_resolve_size(size, kw))
+            if shp:
+                out = _CUDA_FAST_ZEROS(
+                    shp, dt, get_install_context(_owner.jt).target_namespace.Var, dev_id
+                )
+                if out is not None:
+                    return out
     with _new_scope(self, device):
         return _new_finish(_owner.jt.zeros(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
 
@@ -1377,10 +1413,17 @@ _DEVICE_INDEXED = {}
 
 def _clear_device_singletons():
     global _DEVICE_SINGLETON_CLS, _DEVICE_CPU, _DEVICE_META
+    global _PREFLIGHT_ACTIVE_CACHE, _FAST_DATA_VIEW_CLS, _FAST_DATA_OWNER_PROP, _FAST_DATA_0D_PROP
     _DEVICE_SINGLETON_CLS = None
     _DEVICE_CPU = None
     _DEVICE_META = None
     _DEVICE_INDEXED.clear()
+    _PREFLIGHT_ACTIVE_CACHE = False
+    _FAST_DATA_VIEW_CLS = None
+    _FAST_DATA_OWNER_PROP = None
+    _FAST_DATA_0D_PROP = None
+    from .autograd_api import _clear_autograd_state_cache
+    _clear_autograd_state_cache()
 
 
 def _cached_device(kind, index=None):
@@ -1698,6 +1741,12 @@ def _torch_getitem(self, slices):
     return out
 
 
+_PREFLIGHT_ACTIVE_CACHE = False
+_FAST_DATA_VIEW_CLS = None
+_FAST_DATA_OWNER_PROP = None
+_FAST_DATA_0D_PROP = None
+
+
 def _data_get(self):
     # Only when this interpreter is actually serving the torch
     # namespace. Composition runs either way, and a plain
@@ -1705,25 +1754,59 @@ def _data_get(self):
     # is a numpy view -- code like ``a.data[mask]`` with a numpy mask
     # depends on it, and 2.0 is meant to leave the native interface
     # as it was.
-    preflight = getattr(_owner.jt, "_compat_preflight_result", None)
-    if not getattr(preflight, "active", False):
-        _context = get_install_context(_owner.jt)
-        Var = _context.state["Var"]
-        _native = _context.state["tensor_native_api"]
-        _native_data_descriptor = _native['_native_data_descriptor']
-        from ...tensor_state import compatibility_owner
-        torch_mode = (
-            bool(vars(compatibility_owner(_owner.jt)).get(
-                "_torch_compat_install_complete", False))
-            or compatibility_owner(_owner.jt) is not _owner.jt
-        )
-        if _native_data_descriptor is not None and not torch_mode:
-            return _native_data_descriptor.__get__(self, Var)
+    global _PREFLIGHT_ACTIVE_CACHE
+    if not _PREFLIGHT_ACTIVE_CACHE:
+        preflight = getattr(_owner.jt, "_compat_preflight_result", None)
+        if getattr(preflight, "active", False):
+            _PREFLIGHT_ACTIVE_CACHE = True
+        else:
+            _context = get_install_context(_owner.jt)
+            Var = _context.state["Var"]
+            _native = _context.state["tensor_native_api"]
+            _native_data_descriptor = _native['_native_data_descriptor']
+            from ...tensor_state import compatibility_owner
+            torch_mode = (
+                bool(vars(compatibility_owner(_owner.jt)).get(
+                    "_torch_compat_install_complete", False))
+                or compatibility_owner(_owner.jt) is not _owner.jt
+            )
+            if _native_data_descriptor is not None and not torch_mode:
+                return _native_data_descriptor.__get__(self, Var)
     view = self._storage_data_alias()
     sd = self.__dict__
-    if sd and sd.get("_torch_0d", False):
-        view._torch_0d = True
-    view._torch_data_owner = self
+    if sd:
+        st = sd.get("_torch_object_state")
+        if type(st) is _TensorObjectState:
+            is_0d = st.scalar_marker
+        else:
+            is_0d = bool(sd.get("_torch_0d", False))
+    else:
+        is_0d = False
+    global _FAST_DATA_VIEW_CLS, _FAST_DATA_OWNER_PROP, _FAST_DATA_0D_PROP
+    vcls = type(view)
+    if _FAST_DATA_VIEW_CLS is None:
+        own_p = vcls.__dict__.get("_torch_data_owner")
+        z_p = vcls.__dict__.get("_torch_0d")
+        if (isinstance(own_p, property) and own_p.fset is not None
+                and own_p.fset.__module__ == "jittor.compat.torch.tensor_object_state"
+                and isinstance(z_p, property) and z_p.fset is not None
+                and z_p.fset.__module__ == "jittor.compat.torch.tensor_object_state"):
+            _FAST_DATA_VIEW_CLS = vcls
+            _FAST_DATA_OWNER_PROP = own_p
+            _FAST_DATA_0D_PROP = z_p
+    vd = view.__dict__
+    if (vcls is _FAST_DATA_VIEW_CLS and not vd
+            and vcls.__dict__.get("_torch_data_owner") is _FAST_DATA_OWNER_PROP
+            and vcls.__dict__.get("_torch_0d") is _FAST_DATA_0D_PROP):
+        vst = _TensorObjectState()
+        vst.data_owner = self
+        if is_0d:
+            vst.scalar_marker = True
+        vd["_torch_object_state"] = vst
+    else:
+        if is_0d:
+            view._torch_0d = True
+        view._torch_data_owner = self
     # Scalar-state and owner callbacks run first, as on the generic path.
     # Only the subsequent shared-memory metadata scan may be elided.
     if _PLAIN_DATA_METADATA is not None and _PLAIN_DATA_METADATA(self):
@@ -1799,7 +1882,15 @@ _FAST_REAL_DTYPES = frozenset((
 
 def _to(self, *args, **kwargs):
     d = getattr(self, "__dict__", None)
-    if not d:
+    plain_dict = not d
+    if not plain_dict and len(d) == 1:
+        st = d.get("_torch_object_state")
+        if (type(st) is _TensorObjectState
+                and not st.force_cpu
+                and not st.scalar_marker
+                and st.rms_norm_unit_weight is None):
+            plain_dict = True
+    if plain_dict:
         if len(args) == 1 and not kwargs:
             arg0 = args[0]
             if isinstance(arg0, _owner.dtype):
@@ -1810,6 +1901,7 @@ def _to(self, *args, **kwargs):
                     if placement == 0 or (placement > 0 and self.location() != "cpu"):
                         return self
                 elif (tgt_name in _FAST_REAL_DTYPES and src_name in _FAST_REAL_DTYPES
+                      and (not d or tgt_name != "float32" or src_name not in ("float16", "bfloat16"))
                       and placement > 0 and self.location() != "cpu"):
                     res = self.cast(tgt_name)
                     if (tgt_name == "float64" and placement == 1
@@ -1845,6 +1937,16 @@ def _to(self, *args, **kwargs):
                             idx_s = arg0[4:]
                             if idx_s.isdigit() and int(idx_s) == int(self.device_id):
                                 return self
+            elif isinstance(arg0, _owner.device):
+                placement = self.placement_backend
+                dt_kind = arg0.type
+                if dt_kind == "cpu" and placement == 0:
+                    return self
+                if placement in (1, 2) and self.location() != "cpu":
+                    if (dt_kind == "cuda" and placement == 1) or (dt_kind in ("npu", "acl") and placement == 2):
+                        tgt_idx = max(int(_owner.jt.core.current_device()), 0) if arg0.index is None else int(arg0.index)
+                        if int(self.device_id) == tgt_idx:
+                            return self
     elif d.get("_torch_wrapper_meta") is not None:
         from ...wrapper_subclass import _w_to
         return _w_to(self, *args, **kwargs)
@@ -3155,8 +3257,34 @@ def _api_log1p_(self):
                preserve_storage=True)
 
 
+_EAGER_CUDA_NORM_FN = None
+
+
 def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
               keepdim=False, dtype=None, eps=None, **kw):
+    if (dim is None and keepdims is None and not keepdim and not rest
+            and dtype is None and eps is None and not kw
+            and (p == 2 or p == 2.0 or p == "fro")
+            and not isinstance(p, bool)
+            and _owner.jt.flags.use_cuda and self.placement_backend == 1
+            and not getattr(self, "_is_meta", False)
+            and (_owner.jt.flags.no_grad or not self.requires_grad)
+            and self.numel() > 0 and self._storage_is_contiguous()):
+        dt_name = _jittor_dtype_name(self.dtype)
+        if dt_name == "float32" or dt_name == "float64":
+            global _EAGER_CUDA_NORM_FN
+            eager = _EAGER_CUDA_NORM_FN
+            if eager is None:
+                eager = getattr(_owner.jt.core, "_try_cuda_eager_clip_grad_norm", False)
+                _EAGER_CUDA_NORM_FN = eager
+            if eager:
+                src = self
+                if dt_name == "float64":
+                    from jittor.linalg.norms import resolve_widen_f64_source
+                    src = resolve_widen_f64_source(self)
+                res_pair = eager([src], 0.0, -2.0 if dt_name == "float64" else -1.0, type(self), 2.0)
+                if res_pair is not None:
+                    return res_pair[0]
     # jittor's internal convention is norm(p, dim, keepdims, eps): when a
     # 4th positional eps (a non-bool number) or an explicit eps= is present,
     # this is an internal call -- delegate verbatim to the native op so its

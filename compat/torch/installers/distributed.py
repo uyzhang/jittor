@@ -936,6 +936,12 @@ class _ReduceOp:
 
 _ReduceOp.RedOpType = _ReduceOp
 
+_IDENTITY_SINGLE_RANK_OPS = frozenset((
+    _ReduceOp.SUM, _ReduceOp.MEAN, _ReduceOp.AVG,
+    _ReduceOp.MAX, _ReduceOp.MIN, _ReduceOp.PRODUCT,
+    _ReduceOp.BAND, _ReduceOp.BOR, _ReduceOp.BXOR,
+))
+
 
 def _nccl_direct_target(group):
     if (_step_capture.active() or _step_capture.tracing()
@@ -968,6 +974,16 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
         # on -- work it is not part of.
         return _collective_result(tensor, async_op, issued=False)
     reduce_name = _reduce_name(op, _ReduceOp)
+    if (size == 1
+            and (op is None or (type(op) is int and op in _IDENTITY_SINGLE_RANK_OPS))
+            and (group is None or (
+                type(group) is _process_group.ProcessGroup
+                and "_all_reduce" not in group.__dict__
+                and "all_reduce" not in group.__dict__
+                and type(group)._all_reduce is _process_group.ProcessGroup._all_reduce
+                and type(group).all_reduce is _process_group.ProcessGroup.all_reduce
+            ))):
+        return _collective_result(tensor, async_op, issued=False)
     if (size > 1 and isinstance(tensor, jt.Var)
             and getattr(tensor, "_torch_wrapper_meta", None) is None
             and reduce_name in ("sum", "max", "min", "product")):
