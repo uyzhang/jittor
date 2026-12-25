@@ -374,8 +374,12 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                             v = torch.var(x, dim=dim, keepdim=keepdim, correction=corr)
                             s = torch.std(x, dim=dim, keepdim=keepdim, correction=corr)
                             if not keepdim:
-                                self.assertEqual(v._producer_name(), "fast_reduce_ext")
-                                self.assertEqual(s._producer_name(), "fast_reduce_ext")
+                                if x.is_finished and jt.flags.cuda_kernel_math == "strict":
+                                    self.assertTrue(v.is_finished)
+                                    self.assertTrue(s.is_finished)
+                                else:
+                                    self.assertEqual(v._producer_name(), "fast_reduce_ext")
+                                    self.assertEqual(s._producer_name(), "fast_reduce_ext")
                             self.assertEqual(tuple(v.shape), exp_shape)
                             self.assertEqual(tuple(s.shape), exp_shape)
                             ref_v = np.var(x_np.astype(np.float64), ddof=corr)
@@ -386,6 +390,18 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                             np.testing.assert_allclose(
                                 _to_f64(s).reshape(()), ref_s, rtol=1e-5, atol=1e-5
                             )
+
+            # Pending (unfinished) inputs continue routing through lazy fast_reduce_ext.
+            x_pend = torch.tensor(
+                rng.standard_normal((2, 3, 4), dtype=np.dtype("float32")),
+                device="cuda",
+                dtype=torch.float32,
+            ) + 0.0
+            self.assertFalse(x_pend.is_finished)
+            vp = torch.var(x_pend, dim=None, correction=1)
+            sp = torch.std(x_pend, dim=None, correction=1)
+            self.assertEqual(vp._producer_name(), "fast_reduce_ext")
+            self.assertEqual(sp._producer_name(), "fast_reduce_ext")
 
             # 0D scalar and 1D length-1 edge cases: correction=1 -> NaN, correction=0 -> 0.0
             for shape in ((), (1,)):

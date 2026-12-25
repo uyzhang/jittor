@@ -4230,4 +4230,167 @@ void cuda_fast_silu_mul(const void* x, const void* y, void* out, int64_t n, int 
     checkCudaErrors(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void k_sum_lastdim_warp_f32(
+    const float* __restrict__ xp, float* __restrict__ out,
+    int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const bool vec4_ok = ((width & 3) == 0) && is_aligned16(xp);
+    const int64_t w4 = width >> 2;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const float* r = xp + row * width;
+        float acc = 0.0f;
+        if (vec4_ok) {
+            const float4* r4 = reinterpret_cast<const float4*>(r);
+            for (int64_t c = lane; c < w4; c += 32) {
+                float4 v = __ldg(r4 + c);
+                acc += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            for (int64_t c = lane; c < width; c += 32) {
+                acc += __ldg(r + c);
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, d);
+        }
+        if (lane == 0) out[row] = acc;
+    }
+}
+
+__global__ void k_sum_lastdim_block_f32(
+    const float* __restrict__ xp, float* __restrict__ out,
+    int64_t rows, int64_t width
+) {
+    __shared__ float s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const bool vec4_ok = ((width & 3) == 0) && is_aligned16(xp);
+    const int64_t w4 = width >> 2;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const float* r = xp + row * width;
+        float acc = 0.0f;
+        if (vec4_ok) {
+            const float4* r4 = reinterpret_cast<const float4*>(r);
+            for (int64_t c = tid; c < w4; c += 256) {
+                float4 v = __ldg(r4 + c);
+                acc += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            for (int64_t c = tid; c < width; c += 256) {
+                acc += __ldg(r + c);
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, d);
+        }
+        if (lane == 0) s[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : 0.0f;
+            #pragma unroll
+            for (int d = 4; d > 0; d >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, d);
+            }
+            if (lane == 0) out[row] = v;
+        }
+        __syncthreads();
+    }
+}
+
+template <int OP>
+__device__ __forceinline__ float apply_binary_scalar_f32(float a, float s) {
+    if constexpr (OP == 0) return a + s;
+    else if constexpr (OP == 1) return a - s;
+    else if constexpr (OP == 2) return s - a;
+    else if constexpr (OP == 3) return a * s;
+    else if constexpr (OP == 4) return __fdiv_rn(a, s);
+    else return __fdiv_rn(s, a);
+}
+
+template <int OP>
+__global__ void k_binary_scalar_f32(
+    const float* __restrict__ xp, float scalar, float* __restrict__ out, int64_t n
+) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        out[i] = apply_binary_scalar_f32<OP>(__ldg(xp + i), scalar);
+    }
+}
+
+template <int OP>
+__global__ void k_binary_scalar_f32_vec4(
+    const float4* __restrict__ xp, float scalar, float4* __restrict__ out, int64_t n4
+) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n4;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float4 v = __ldg(xp + i);
+        float4 r;
+        r.x = apply_binary_scalar_f32<OP>(v.x, scalar);
+        r.y = apply_binary_scalar_f32<OP>(v.y, scalar);
+        r.z = apply_binary_scalar_f32<OP>(v.z, scalar);
+        r.w = apply_binary_scalar_f32<OP>(v.w, scalar);
+        out[i] = r;
+    }
+}
+
+template <int OP>
+void launch_binary_scalar_f32(const float* x, float scalar, float* out, int64_t n, cudaStream_t stream) {
+    if (n >= 4 && (n & 3) == 0 && is_aligned16(x) && is_aligned16(out)) {
+        int64_t n4 = n >> 2;
+        int threads = (n4 < 256) ? static_cast<int>((n4 + 31) & ~31LL) : 256;
+        int blocks = (n4 < 256) ? 1 : grid_blocks(n4);
+        k_binary_scalar_f32_vec4<OP><<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(x), scalar, reinterpret_cast<float4*>(out), n4);
+    } else {
+        int threads = (n < 256) ? static_cast<int>((n + 31) & ~31LL) : 256;
+        int blocks = (n < 256) ? 1 : grid_blocks(n);
+        k_binary_scalar_f32<OP><<<blocks, threads, 0, stream>>>(x, scalar, out, n);
+    }
+}
+
+} // namespace
+
+void cuda_fast_sum_lastdim_f32(
+    const float* x, float* out, int64_t rows, int64_t width
+) {
+    if (rows <= 0 || width <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
+    if (width <= 4096) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        k_sum_lastdim_warp_f32<<<blocks, 256, 0, stream>>>(x, out, rows, width);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        k_sum_lastdim_block_f32<<<blocks, 256, 0, stream>>>(x, out, rows, width);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_binary_scalar_f32(
+    int op_code, const float* x, float scalar, float* out, int64_t n
+) {
+    if (n <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
+    switch (op_code) {
+        case 0: launch_binary_scalar_f32<0>(x, scalar, out, n, stream); break;
+        case 1: launch_binary_scalar_f32<1>(x, scalar, out, n, stream); break;
+        case 2: launch_binary_scalar_f32<2>(x, scalar, out, n, stream); break;
+        case 3: launch_binary_scalar_f32<3>(x, scalar, out, n, stream); break;
+        case 4: launch_binary_scalar_f32<4>(x, scalar, out, n, stream); break;
+        case 5: launch_binary_scalar_f32<5>(x, scalar, out, n, stream); break;
+        default: return;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
 } // namespace jittor

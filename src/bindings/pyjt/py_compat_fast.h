@@ -340,6 +340,10 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0=0.0, double p1=0.0,
 PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id);
 // @pyjt(_cuda_eager_var_std)
 PyObject* cuda_eager_var_std(PyObject* x, int dim, double correction, bool keepdim, bool take_sqrt);
+// @pyjt(_cuda_eager_var_std_fast)
+PyObject* cuda_eager_var_std_fast(PyObject* x, PyObject* dim_obj, double correction, bool keepdim, bool take_sqrt);
+// @pyjt(_cuda_eager_sum_lastdim)
+PyObject* cuda_eager_sum_lastdim(PyObject* x, int64 dim, bool keepdim);
 // @pyjt(_cuda_eager_prod)
 PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim);
 // @pyjt(_cuda_eager_minmax_dim)

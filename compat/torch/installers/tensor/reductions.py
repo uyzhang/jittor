@@ -1,15 +1,26 @@
 """Torch tensor reductions ownership."""
 
 _CUDA_EAGER_VAR_STD = None
+_CUDA_EAGER_VAR_STD_FAST = None
 _CUDA_EAGER_MINMAX = None
 _CUDA_EAGER_RED_PROBED = False
+_OWNER_MOD = None
+
+
+def _get_owner():
+    global _OWNER_MOD
+    if _OWNER_MOD is None:
+        from importlib import import_module as _import_module
+        _OWNER_MOD = _import_module(__package__)
+    return _OWNER_MOD
 
 
 def _probe_eager_red():
-    global _CUDA_EAGER_VAR_STD, _CUDA_EAGER_MINMAX, _CUDA_EAGER_RED_PROBED
+    global _CUDA_EAGER_VAR_STD, _CUDA_EAGER_VAR_STD_FAST, _CUDA_EAGER_MINMAX, _CUDA_EAGER_RED_PROBED
     if not _CUDA_EAGER_RED_PROBED:
         import jittor as jt
         _CUDA_EAGER_VAR_STD = getattr(jt.core, "_cuda_eager_var_std", None)
+        _CUDA_EAGER_VAR_STD_FAST = getattr(jt.core, "_cuda_eager_var_std_fast", None)
         _CUDA_EAGER_MINMAX = getattr(jt.core, "_cuda_eager_minmax_dim", None)
         _CUDA_EAGER_RED_PROBED = True
 
@@ -309,13 +320,20 @@ def _multidim_var(input, dims, unbiased, keepdim, correction=None):
 def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
         correction=None, axis=None, **kwargs):
     """Return Torch's variance, unbiased unless told otherwise."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
     if axis is not None:
         dim = axis
     corr_val = _resolve_correction(unbiased, correction, "var")
-    biased = corr_val != 0.0
     kept = bool(keepdim) or bool(keepdims)
+    if not _CUDA_EAGER_RED_PROBED:
+        _probe_eager_red()
+    if _CUDA_EAGER_VAR_STD_FAST is not None and not kwargs:
+        _ed = None if (isinstance(dim, (tuple, list)) and len(dim) == 0) else dim
+        if _ed is None or type(_ed) is int:
+            fast_e = _CUDA_EAGER_VAR_STD_FAST(input, _ed, corr_val, kept, False)
+            if fast_e is not None:
+                return fast_e
+    _owner = _get_owner()
+    biased = corr_val != 0.0
     is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
     if not is_complex:
         if dim is None or (isinstance(dim, (tuple, list)) and len(dim) == 0):
@@ -349,11 +367,19 @@ def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     Apply Torch's configurable correction in ``var`` and share the native
     zero-gradient convention at zero variance.
     """
-    from importlib import import_module as _import_module
-    from jittor._core.var import _std_sqrt
-    _owner = _import_module(__package__)
     eff_dim = axis if axis is not None else dim
     corr_val = _resolve_correction(unbiased, correction, "std")
+    kept = bool(keepdim) or bool(keepdims)
+    if not _CUDA_EAGER_RED_PROBED:
+        _probe_eager_red()
+    if _CUDA_EAGER_VAR_STD_FAST is not None and not kwargs:
+        _ed = None if (isinstance(eff_dim, (tuple, list)) and len(eff_dim) == 0) else eff_dim
+        if _ed is None or type(_ed) is int:
+            fast_e = _CUDA_EAGER_VAR_STD_FAST(input, _ed, corr_val, kept, True)
+            if fast_e is not None:
+                return fast_e
+    from jittor._core.var import _std_sqrt
+    _owner = _get_owner()
     is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
     if not is_complex:
         kept = bool(keepdim) or bool(keepdims)
