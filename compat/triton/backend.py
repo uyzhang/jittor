@@ -4566,10 +4566,14 @@ def _build_c_plan_common(
         c_int_lo = 0
         c_int_hi_incl = 0
         if has_bounds:
-            if int_hi > ((1 << 63) - 1):
+            if int_hi > (1 << 63):
+                if int_lo < 0 or int_hi != (1 << 64):
+                    return None
                 is_u64 = True
                 u64_lo = int(int_lo)
             else:
+                if int_lo < -(1 << 63):
+                    return None
                 c_int_lo = int(int_lo)
                 c_int_hi_incl = int(int_hi) - 1
         has_excl = excl_lo is not None

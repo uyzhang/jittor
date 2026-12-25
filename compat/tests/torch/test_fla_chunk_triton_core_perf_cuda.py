@@ -367,6 +367,214 @@ class TestTritonCFastPlanCuda(unittest.TestCase):
         jt.sync_all(True)
         np.testing.assert_allclose(y63.cpu().numpy(), np.arange(63, dtype=np.float32) * 4.0)
 
+    def test_c_fastplan_i64_and_u64_scalar_bounds_and_excl_fallback(self):
+        import triton
+        import triton.language as tl
+        import jittor.compat.triton as jt_triton
+
+        # 1. Annotated tl.int64 in Autotuner must build and hit C FastPlan cleanly (no OverflowError).
+        @triton.autotune(
+            configs=[
+                triton.Config({"BLOCK": 32}, num_warps=2),
+                triton.Config({"BLOCK": 64}, num_warps=4),
+            ],
+            key=["n"],
+        )
+        @triton.jit(do_not_specialize=["val"])
+        def _ann_i64_kernel(out_ptr, n, val: tl.int64, BLOCK: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            tl.store(out_ptr + offs, tl.full([BLOCK], val, tl.int64), mask=mask)
+
+        out = torch.empty((64,), device="cuda", dtype=torch.int64)
+        for v in ((1 << 35) + 7, -(1 << 63), (1 << 63) - 1, 0, -1234567890123):
+            for _ in range(3):
+                _ann_i64_kernel[(2,)](out_ptr=out, n=64, val=v)
+            jt.sync_all(True)
+            np.testing.assert_array_equal(out.cpu().numpy(), np.full(64, v, dtype=np.int64))
+        cplans = getattr(_ann_i64_kernel, "_jt_fused_plans", {}).get(jt_triton._C_PLANS_KEY)
+        self.assertIsNotNone(cplans)
+        self.assertGreaterEqual(len(cplans), 1)
+
+        # 2. Unannotated i64 / i32 excl_lo..excl_hi fallback / u64 in Heuristics.
+        @triton.heuristics({"IS_BIG": lambda args: True})
+        @triton.jit(do_not_specialize=["val"])
+        def _unann_int_kernel(out_ptr, n, val, BLOCK: tl.constexpr, IS_BIG: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            v64 = val.to(tl.int64)
+            tl.store(out_ptr + offs, tl.full([BLOCK], v64, tl.int64), mask=mask)
+
+        # Warm up unannotated i64 (populates i64 C FastPlan with excl_lo=-(1<<31), excl_hi=(1<<31)).
+        for v in ((1 << 35) + 7, -(1 << 63), (1 << 63) - 1):
+            for _ in range(3):
+                _unann_int_kernel[(1,)](out_ptr=out, n=64, val=v, BLOCK=64)
+            jt.sync_all(True)
+            np.testing.assert_array_equal(out.cpu().numpy(), np.full(64, v, dtype=np.int64))
+
+        # Passing an i32 value (42) must miss i64 excl range cleanly and run i32 kernel accurately.
+        for _ in range(3):
+            _unann_int_kernel[(1,)](out_ptr=out, n=64, val=42, BLOCK=64)
+        jt.sync_all(True)
+        np.testing.assert_array_equal(out.cpu().numpy(), np.full(64, 42, dtype=np.int64))
+
+        # Passing u64 values (>= 1<<63) must compile & run u64 C FastPlan cleanly (bit-exact in int64 view).
+        for uv in ((1 << 63) + 17, (1 << 64) - 1):
+            for _ in range(3):
+                _unann_int_kernel[(1,)](out_ptr=out, n=64, val=uv, BLOCK=64)
+            jt.sync_all(True)
+            exp_i64 = np.int64(np.uint64(uv).view(np.int64))
+            np.testing.assert_array_equal(out.cpu().numpy(), np.full(64, exp_i64, dtype=np.int64))
+
+        hcplans = getattr(_unann_int_kernel, "_jt_heur_fused", {}).get(jt_triton._C_PLANS_KEY)
+        self.assertIsNotNone(hcplans)
+        self.assertGreaterEqual(len(hcplans), 3)
+
+    def test_dispatch_plans_shrinking_cplans_in_grid_callback_and_make_plan_guards(self):
+        import triton
+        import triton.language as tl
+        import jittor.compat.triton as jt_triton
+        from jittor.compat.triton import backend as tb
+
+        # 1. Shrinking cplans inside a callable grid must NEVER segfault dispatch_plans.
+        @triton.heuristics({"ADD_ONE": lambda args: args["tag"] == 2})
+        @triton.jit
+        def _shrink_kernel(out_ptr, n, tag: tl.constexpr, BLOCK: tl.constexpr, ADD_ONE: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            val = float(tag) + (1.0 if ADD_ONE else 0.0)
+            tl.store(out_ptr + offs, tl.full([BLOCK], val, tl.float32), mask=mask)
+
+        out = torch.empty((64,), device="cuda", dtype=torch.float32)
+        def _ok_grid(meta):
+            return (1,)
+
+        for tag in (1, 2):
+            for _ in range(3):
+                _shrink_kernel[_ok_grid](out_ptr=out, n=64, tag=tag, BLOCK=64)
+        jt.sync_all(True)
+        cplans = _shrink_kernel._jt_heur_fused[jt_triton._C_PLANS_KEY]
+        self.assertEqual(len(cplans), 2)
+
+        # Callback clears cplans AND returns [1] (list -> miss rc == 0 on plan 0 while len becomes 0!).
+        def _clearing_miss_grid(meta):
+            cplans.clear()
+            return [1]
+
+        out.zero_()
+        _shrink_kernel[_clearing_miss_grid](out_ptr=out, n=64, tag=2, BLOCK=64)
+        jt.sync_all(True)
+        np.testing.assert_allclose(out.cpu().numpy(), np.full(64, 3.0, dtype=np.float32))
+
+        # Re-populate 2 plans, then clear cplans on a HIT path (returning valid tuple (1,)).
+        for tag in (1, 2):
+            for _ in range(3):
+                _shrink_kernel[_ok_grid](out_ptr=out, n=64, tag=tag, BLOCK=64)
+        cplans = _shrink_kernel._jt_heur_fused[jt_triton._C_PLANS_KEY]
+        self.assertGreaterEqual(len(cplans), 2)
+
+        def _clearing_hit_grid(meta):
+            cplans.clear()
+            return (1,)
+
+        out.zero_()
+        _shrink_kernel[_clearing_hit_grid](out_ptr=out, n=64, tag=2, BLOCK=64)
+        jt.sync_all(True)
+        np.testing.assert_allclose(out.cpu().numpy(), np.full(64, 3.0, dtype=np.float32))
+
+        # 2. make_plan sequence validation rejects non-list/tuple AT fields cleanly (never crashes).
+        fm = tb._fast_launcher()
+        self.assertIsNotNone(fm)
+        base_spec = {
+            "mode": 0,
+            "n_pos": 0,
+            "n_kw": 1,
+            "has_warmup_kw": False,
+            "is_callable_grid": False,
+            "bmod_dict": {},
+            "env_data": None,
+            "bscope": object(),
+            "cs": object(),
+            "gcap": lambda: False,
+            "scap": lambda: False,
+            "jt_cur_dev": lambda: 0,
+            "sync_fn": lambda *a: None,
+            "preserve_fn": lambda *a: None,
+            "jt_flags": jt.flags,
+            "def_compile": None,
+            "def_drv": None,
+            "def_guard": None,
+            "def_stats": None,
+            "jitfn": _shrink_kernel.fn,
+            "owner_cls": type(_shrink_kernel),
+            "compile_cache": {},
+            "compile_key": ("k",),
+            "info": None,
+            "driver_insts": {},
+            "drv": None,
+            "params_ref": None,
+            "sig_ref": None,
+            "launch_dev": 0,
+            "err_cls": RuntimeError,
+            "func_val": 1,
+            "bx": 64,
+            "shared": 0,
+            "stream": 0,
+            "total_slots": 0,
+            "n_null_scratch": 0,
+            "const_checks": [],
+            "var_specs": [],
+            "scalar_specs": [],
+            "extra_kw_keys": [],
+            "dyn_meta": [],
+            "exp_cfg": triton.Config({}),
+            "exp_cfg_cls": triton.Config,
+            "orig_all_kw": triton.Config.all_kwargs,
+            "exp_ckw": {},
+            "cfg_attrs": [],
+            "cfg_kw_checks": [],
+            "extra_at": [],
+            "static_at_key": None,
+            "at_key_elems": [],
+        }
+        for bad_field in ("cfg_attrs", "cfg_kw_checks", "extra_at", "at_key_elems"):
+            bad = dict(base_spec)
+            bad[bad_field] = 12345
+            with self.assertRaises((ValueError, TypeError)):
+                fm.make_plan(bad)
+
+        # 3. Dynamic class mutation (installing a data descriptor on a Config subclass) invalidates tp_version_tag.
+        class _DynCfg(triton.Config):
+            pass
+
+        @triton.autotune(
+            configs=[
+                _DynCfg({"BLOCK": 64, "MUL": 2.0}, num_warps=2),
+                _DynCfg({"BLOCK": 128, "MUL": 2.0}, num_warps=4),
+            ],
+            key=["n"],
+        )
+        @triton.jit
+        def _dyn_cfg_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr, MUL: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            tl.store(y_ptr + offs, tl.load(x_ptr + offs, mask=mask, other=0.0) * MUL, mask=mask)
+
+        x = torch.arange(64, device="cuda", dtype=torch.float32)
+        y = torch.empty_like(x)
+        x.sync()
+        for _ in range(3):
+            _dyn_cfg_kernel[(1,)](x_ptr=x, y_ptr=y, n=64)
+        jt.sync_all(True)
+        np.testing.assert_allclose(y.cpu().numpy(), np.arange(64, dtype=np.float32) * 2.0)
+        self.assertGreaterEqual(len(_dyn_cfg_kernel._jt_fused_plans[jt_triton._C_PLANS_KEY]), 1)
+
+        # Mutate _DynCfg class (bumps tp_version_tag) with a data descriptor returning a new kwargs dict.
+        _DynCfg.kwargs = property(lambda self: {"BLOCK": 64, "MUL": 7.0})
+        _dyn_cfg_kernel[(1,)](x_ptr=x, y_ptr=y, n=64)
+        jt.sync_all(True)
+        np.testing.assert_allclose(y.cpu().numpy(), np.arange(64, dtype=np.float32) * 7.0)
+
 
 @unittest.skipUnless(_triton_ready(), "needs CUDA and Triton")
 class TestAutogradTritonAndFactoriesFastPathsCuda(unittest.TestCase):

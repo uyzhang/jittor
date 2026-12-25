@@ -538,6 +538,17 @@ static inline PyObject *get_fast_attr(PyObject *obj, getter fn, void *clo, PyObj
     return PyObject_GetAttr(obj, name);
 }
 
+static inline unsigned int valid_type_version(PyTypeObject *tp) {
+    if (!PyType_HasFeature(tp, Py_TPFLAGS_VALID_VERSION_TAG) || tp->tp_version_tag == 0) {
+        return 0;
+    }
+    return tp->tp_version_tag;
+}
+
+static inline int type_version_matches(PyTypeObject *tp, unsigned int ver) {
+    return PyType_HasFeature(tp, Py_TPFLAGS_VALID_VERSION_TAG) && tp->tp_version_tag == ver;
+}
+
 static int has_data_descr(PyTypeObject *tp, PyObject *name) {
     PyObject *d = _PyType_Lookup(tp, name);
     return (d != NULL && Py_TYPE(d)->tp_descr_set != NULL);
@@ -734,7 +745,7 @@ static int fast_plan_exec(FastPlan *p, PyObject *owner, PyObject *args, PyObject
 
     /* 5. Owner -> JITFunction -> cache -> driver -> device guards. */
     if (Py_TYPE(owner) != p->owner_cls ||
-        (p->owner_cls_ver != 0 && p->owner_cls->tp_version_tag != p->owner_cls_ver)) {
+        !type_version_matches(p->owner_cls, p->owner_cls_ver)) {
         return 0;
     }
     PyObject *owner_dict = PyObject_GenericGetDict(owner, NULL);
@@ -749,7 +760,7 @@ static int fast_plan_exec(FastPlan *p, PyObject *owner, PyObject *args, PyObject
     }
 
     if (Py_TYPE(p->jitfn) != p->jitfn_cls ||
-        (p->jitfn_cls_ver != 0 && p->jitfn_cls->tp_version_tag != p->jitfn_cls_ver)) {
+        !type_version_matches(p->jitfn_cls, p->jitfn_cls_ver)) {
         Py_DECREF(owner_dict);
         return 0;
     }
@@ -781,7 +792,7 @@ static int fast_plan_exec(FastPlan *p, PyObject *owner, PyObject *args, PyObject
     if (p->mode == FP_MODE_AT) {
         PyObject *cfg = p->exp_cfg;
         if (Py_TYPE(cfg) != p->exp_cfg_cls ||
-            (p->exp_cfg_cls_ver != 0 && p->exp_cfg_cls->tp_version_tag != p->exp_cfg_cls_ver) ||
+            !type_version_matches(p->exp_cfg_cls, p->exp_cfg_cls_ver) ||
             _PyType_Lookup(p->exp_cfg_cls, s_all_kwargs) != p->orig_all_kw) {
             Py_DECREF(owner_dict);
             return 0;
@@ -855,7 +866,7 @@ static int fast_plan_exec(FastPlan *p, PyObject *owner, PyObject *args, PyObject
         const VarSpec *vs = &p->vars[vi];
         PyObject *v = fetch_arg(vs->is_kw, vs->pos_idx, vs->kw_key, args, kwargs);
         if (!v || Py_TYPE(v) != vs->vtype ||
-            (vs->vtype_ver != 0 && vs->vtype->tp_version_tag != vs->vtype_ver)) {
+            !type_version_matches(vs->vtype, vs->vtype_ver)) {
             Py_DECREF(owner_dict);
             return 0;
         }
@@ -917,7 +928,7 @@ static int fast_plan_exec(FastPlan *p, PyObject *owner, PyObject *args, PyObject
                 if (!is_scalar_at_type(v)) { Py_DECREF(owner_dict); return 0; }
             } else {
                 if (Py_TYPE(v) != ec->vtype ||
-                    (ec->vtype_ver != 0 && ec->vtype->tp_version_tag != ec->vtype_ver)) {
+                    !type_version_matches(ec->vtype, ec->vtype_ver)) {
                     Py_DECREF(owner_dict);
                     return 0;
                 }
@@ -1432,18 +1443,27 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
 
     v = dict_req(spec, "owner_cls"); if (!v || !PyType_Check(v)) goto fail;
     Py_INCREF(v); p->owner_cls = (PyTypeObject *)v;
-    p->owner_cls_ver = p->owner_cls->tp_version_tag;
-    /* Refuse C plan if owner or jitfn classes use data descriptors for checked attrs. */
+    /* Refuse C plan if owner or jitfn classes use data descriptors for checked attrs
+     * or lack a valid tp_version_tag after _PyType_Lookup. */
     if (has_data_descr(p->owner_cls, s_fn) ||
         (p->mode == FP_MODE_AT && (has_data_descr(p->owner_cls, s_cache) ||
                                    has_data_descr(p->owner_cls, s_best_config)))) {
         Py_DECREF(p);
         Py_RETURN_NONE;
     }
+    p->owner_cls_ver = valid_type_version(p->owner_cls);
+    if (p->owner_cls_ver == 0) {
+        Py_DECREF(p);
+        Py_RETURN_NONE;
+    }
     p->jitfn_cls = Py_TYPE(p->jitfn);
     Py_INCREF((PyObject *)p->jitfn_cls);
-    p->jitfn_cls_ver = p->jitfn_cls->tp_version_tag;
     if (has_data_descr(p->jitfn_cls, s_params) || has_data_descr(p->jitfn_cls, s_signature)) {
+        Py_DECREF(p);
+        Py_RETURN_NONE;
+    }
+    p->jitfn_cls_ver = valid_type_version(p->jitfn_cls);
+    if (p->jitfn_cls_ver == 0) {
         Py_DECREF(p);
         Py_RETURN_NONE;
     }
@@ -1529,19 +1549,21 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
             if (!PyType_Check(vt)) goto fail;
             Py_INCREF(vt);
             vs->vtype = (PyTypeObject *)vt;
-            vs->vtype_ver = vs->vtype->tp_version_tag;
             vs->exp_dt = PyTuple_GET_ITEM(it, 3);
             Py_INCREF(vs->exp_dt);
             vs->exp_align = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 4));
             vs->slot_idx = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 5));
             if (PyErr_Occurred() || vs->slot_idx < 0 || vs->slot_idx >= p->total_slots) goto fail;
-            if (vs->vtype_ver != 0) {
-                resolve_getset(vs->vtype, s_dtype, &vs->get_dtype, &vs->clo_dtype);
-                resolve_getset(vs->vtype, s_device_id, &vs->get_dev_id, &vs->clo_dev_id);
-                resolve_getset(vs->vtype, s_placement_backend, &vs->get_pb, &vs->clo_pb);
-                resolve_getset(vs->vtype, s_is_finished, &vs->get_fin, &vs->clo_fin);
-                resolve_getset(vs->vtype, s_device_ptr_ready, &vs->get_ptr, &vs->clo_ptr);
-                resolve_numel(vs->vtype, &vs->fn_numel, &vs->numel_noargs);
+            resolve_getset(vs->vtype, s_dtype, &vs->get_dtype, &vs->clo_dtype);
+            resolve_getset(vs->vtype, s_device_id, &vs->get_dev_id, &vs->clo_dev_id);
+            resolve_getset(vs->vtype, s_placement_backend, &vs->get_pb, &vs->clo_pb);
+            resolve_getset(vs->vtype, s_is_finished, &vs->get_fin, &vs->clo_fin);
+            resolve_getset(vs->vtype, s_device_ptr_ready, &vs->get_ptr, &vs->clo_ptr);
+            resolve_numel(vs->vtype, &vs->fn_numel, &vs->numel_noargs);
+            vs->vtype_ver = valid_type_version(vs->vtype);
+            if (vs->vtype_ver == 0) {
+                Py_DECREF(p);
+                Py_RETURN_NONE;
             }
         }
     }
@@ -1580,6 +1602,7 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
             ss->has_bounds = PyObject_IsTrue(PyTuple_GET_ITEM(it, 6));
             ss->is_u64 = PyObject_IsTrue(PyTuple_GET_ITEM(it, 7));
             if (ss->is_u64) {
+                if (ss->pack_kind != FP_PACK_I64) goto fail;
                 ss->u64_lo = (uint64_t)PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(it, 8));
             } else if (ss->has_bounds) {
                 ss->int_lo = PyLong_AsLongLong(PyTuple_GET_ITEM(it, 9));
@@ -1638,10 +1661,10 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
         SET_OWNED_FIELD(p->exp_cfg, "exp_cfg");
         v = dict_req(spec, "exp_cfg_cls"); if (!v || !PyType_Check(v)) goto fail;
         Py_INCREF(v); p->exp_cfg_cls = (PyTypeObject *)v;
-        p->exp_cfg_cls_ver = p->exp_cfg_cls->tp_version_tag;
         if (has_data_descr(p->exp_cfg_cls, s_pre_hook) ||
             has_data_descr(p->exp_cfg_cls, s_ir_override) ||
-            has_data_descr(p->exp_cfg_cls, s_kwargs)) {
+            has_data_descr(p->exp_cfg_cls, s_kwargs) ||
+            has_data_descr(p->exp_cfg_cls, s_all_kwargs)) {
             Py_DECREF(p);
             Py_RETURN_NONE;
         }
@@ -1649,12 +1672,14 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
         SET_OWNED_FIELD(p->exp_ckw, "exp_ckw");
 
         v = dict_req(spec, "cfg_attrs"); if (!v) goto fail;
+        if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
         Py_ssize_t nca = PySequence_Fast_GET_SIZE(v);
         if (nca > 4) goto fail;
         p->n_cfg_attrs = (int)nca;
         PyObject **ca_items = PySequence_Fast_ITEMS(v);
         for (int i = 0; i < p->n_cfg_attrs; i++) {
             PyObject *it = ca_items[i];
+            if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) != 2) goto fail;
             p->cfg_attrs[i].key = intern_unicode_ref(PyTuple_GET_ITEM(it, 0));
             if (!p->cfg_attrs[i].key) goto fail;
             if (has_data_descr(p->exp_cfg_cls, p->cfg_attrs[i].key)) {
@@ -1663,8 +1688,15 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
             }
             init_value_check(&p->cfg_attrs[i].vc, PyTuple_GET_ITEM(it, 1));
         }
+        /* Snapshot exp_cfg_cls version AFTER all _PyType_Lookup calls on it. */
+        p->exp_cfg_cls_ver = valid_type_version(p->exp_cfg_cls);
+        if (p->exp_cfg_cls_ver == 0) {
+            Py_DECREF(p);
+            Py_RETURN_NONE;
+        }
 
         v = dict_req(spec, "cfg_kw_checks"); if (!v) goto fail;
+        if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
         p->n_cfg_kw = PySequence_Fast_GET_SIZE(v);
         if (p->n_cfg_kw > 0) {
             p->cfg_kw_checks = PyMem_Calloc((size_t)p->n_cfg_kw, sizeof(NamedValueCheck));
@@ -1672,6 +1704,7 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
             PyObject **ck_items = PySequence_Fast_ITEMS(v);
             for (Py_ssize_t i = 0; i < p->n_cfg_kw; i++) {
                 PyObject *it = ck_items[i];
+                if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) != 2) goto fail;
                 p->cfg_kw_checks[i].key = intern_unicode_ref(PyTuple_GET_ITEM(it, 0));
                 if (!p->cfg_kw_checks[i].key) goto fail;
                 init_value_check(&p->cfg_kw_checks[i].vc, PyTuple_GET_ITEM(it, 1));
@@ -1679,6 +1712,7 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
         }
 
         v = dict_req(spec, "extra_at"); if (!v) goto fail;
+        if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
         p->n_extra_at = PySequence_Fast_GET_SIZE(v);
         if (p->n_extra_at > 0) {
             p->extra_at = PyMem_Calloc((size_t)p->n_extra_at, sizeof(ExtraATCheck));
@@ -1686,6 +1720,7 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
             PyObject **ea_items = PySequence_Fast_ITEMS(v);
             for (Py_ssize_t i = 0; i < p->n_extra_at; i++) {
                 PyObject *it = ea_items[i];
+                if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) < 3) goto fail;
                 ExtraATCheck *ec = &p->extra_at[i];
                 ec->is_kw = PyObject_IsTrue(PyTuple_GET_ITEM(it, 0));
                 if (ec->is_kw) {
@@ -1696,15 +1731,19 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
                     if (ec->pos_idx < 0 || ec->pos_idx >= p->n_pos) goto fail;
                 }
                 ec->kind = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 2));
+                if (PyErr_Occurred() || (ec->kind != 0 && ec->kind != 1)) goto fail;
                 if (ec->kind == 1) {
+                    if (PyTuple_GET_SIZE(it) != 5) goto fail;
                     PyObject *vt = PyTuple_GET_ITEM(it, 3);
                     if (!PyType_Check(vt)) goto fail;
                     Py_INCREF(vt); ec->vtype = (PyTypeObject *)vt;
-                    ec->vtype_ver = ec->vtype->tp_version_tag;
                     ec->exp_dt = PyTuple_GET_ITEM(it, 4);
                     Py_INCREF(ec->exp_dt);
-                    if (ec->vtype_ver != 0) {
-                        resolve_getset(ec->vtype, s_dtype, &ec->get_dtype, &ec->clo_dtype);
+                    resolve_getset(ec->vtype, s_dtype, &ec->get_dtype, &ec->clo_dtype);
+                    ec->vtype_ver = valid_type_version(ec->vtype);
+                    if (ec->vtype_ver == 0) {
+                        Py_DECREF(p);
+                        Py_RETURN_NONE;
                     }
                 }
             }
@@ -1717,6 +1756,7 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
             p->static_at_key = v;
         } else {
             v = dict_req(spec, "at_key_elems"); if (!v) goto fail;
+            if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
             p->n_at_key = PySequence_Fast_GET_SIZE(v);
             if (p->n_at_key > 0) {
                 p->at_key_elems = PyMem_Calloc((size_t)p->n_at_key, sizeof(ATKeyElem));
@@ -1724,12 +1764,14 @@ static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nar
                 PyObject **ak_items = PySequence_Fast_ITEMS(v);
                 for (Py_ssize_t i = 0; i < p->n_at_key; i++) {
                     PyObject *it = ak_items[i];
+                    if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) < 2) goto fail;
                     ATKeyElem *ke = &p->at_key_elems[i];
                     ke->is_const = PyObject_IsTrue(PyTuple_GET_ITEM(it, 0));
                     if (ke->is_const) {
                         ke->const_obj = PyTuple_GET_ITEM(it, 1);
                         Py_INCREF(ke->const_obj);
                     } else {
+                        if (PyTuple_GET_SIZE(it) != 3) goto fail;
                         ke->is_kw = PyObject_IsTrue(PyTuple_GET_ITEM(it, 1));
                         if (ke->is_kw) {
                             ke->kw_key = intern_unicode_ref(PyTuple_GET_ITEM(it, 2));
@@ -1770,21 +1812,25 @@ static PyObject *dispatch_plans(PyObject *self, PyObject *const *args, Py_ssize_
         Py_RETURN_FALSE;
     }
     Py_ssize_t n = PyList_GET_SIZE(plans);
-    for (Py_ssize_t i = 0; i < n; i++) {
+    for (Py_ssize_t i = 0; i < n && i < PyList_GET_SIZE(plans); i++) {
         PyObject *item = PyList_GET_ITEM(plans, i);
         if (!Py_IS_TYPE(item, &FastPlanType)) continue;
         Py_INCREF(item);
         int rc = fast_plan_exec((FastPlan *)item, owner, call_args, call_kwargs);
-        Py_DECREF(item);
-        if (rc < 0) return NULL;
+        if (rc < 0) {
+            Py_DECREF(item);
+            return NULL;
+        }
         if (rc > 0) {
             if (i > 1 && i < PyList_GET_SIZE(plans) && PyList_GET_ITEM(plans, i) == item) {
                 PyObject *first = PyList_GET_ITEM(plans, 0);
                 PyList_SET_ITEM(plans, 0, item);
                 PyList_SET_ITEM(plans, i, first);
             }
+            Py_DECREF(item);
             Py_RETURN_TRUE;
         }
+        Py_DECREF(item);
     }
     Py_RETURN_FALSE;
 }
