@@ -191,6 +191,12 @@ register_kernel("nn.fused_attention", "cuda",
 _INFERENCE_CODE = getattr(jt.core, "_cuda_inference_code", None)
 _PACKED_SLICE_MOD = [None, None]  # [_PLANNER, lookup_packed_slice]
 _BF16_ARCH_CACHE = [None, 0]
+_BF16_NANO = jt.NanoString("bfloat16")
+_F32_NANO = jt.NanoString("float32")
+_TRANSPOSE_0213 = jt.NanoVector((0, 2, 1, 3))
+_JT_VAR_TYPE = jt.Var
+_WIDE_CODE_CACHE = {}
+_WIDE_FWD_STATS_CACHE = {}
 
 
 def _bf16_cuda_min_arch():
@@ -215,34 +221,61 @@ def _get_packed_slice_helpers():
     return planner, _PACKED_SLICE_MOD[1]
 
 
-def _dense_storage_layout_4d_bf16_fast(tensor, no_grad):
+def _dense_storage_layout_4d_bf16_fast(tensor, no_grad, shape=None, finished=False):
     """Ultra-fast resolver for contiguous or 1-hop transpose views when no PackedLinears planner is active.
 
     Returns ``(root, strides, offset, aligned8)`` or None (caller falls back to full resolver).
     """
-    if not (tensor.is_finished or not tensor._is_pending_contiguous()):
+    if not finished and not tensor.is_finished and tensor._is_pending_contiguous():
         return None
-    s0, s1, s2, s3 = tensor.shape
+    if shape is None:
+        shape = tensor.shape
+    s0, s1, s2, s3 = shape
     if s0 <= 0 or s1 <= 0 or s2 <= 0 or s3 <= 0:
         return None
-    st0, st1, st2, st3 = tensor._storage_strides()
-    if st3 != 1 or st0 < 0 or st1 < 0 or st2 < 0:
-        return None
+    # Fast path 1: zero-allocation direct base storage view for (B, S, H, D) -> transpose(1, 2).
+    base = tensor._storage_view_base_object()
+    if base is not None and base._storage_is_contiguous():
+        bs = base.shape
+        if len(bs) == 4 and bs[0] == s0 and bs[1] == s2 and bs[2] == s1 and bs[3] == s3:
+            st2 = s1 * s3
+            st0 = s2 * st2
+            ts = tensor._storage_strides()
+            if ts[0] == st0 and ts[1] == s3 and ts[2] == st2 and ts[3] == 1:
+                b_off = base._storage_offset()
+                if (tensor._storage_offset() == b_off
+                        and (base.dtype is tensor.dtype or base.dtype == tensor.dtype)
+                        and base.placement_backend == tensor.placement_backend
+                        and (base.device_id < 0 or tensor.device_id < 0 or base.device_id == tensor.device_id)):
+                    out_r = base if (no_grad or not base.requires_grad) else base.detach()
+                    al = ((s0 * st0) < (1 << 30) and ((b_off | s3) & 7) == 0)
+                    return out_r, (st0, s3, st2, 1), 0, al
+    # Fast path 2: already dense contiguous (B, H, S, D).
     if tensor._storage_is_contiguous():
+        st1 = s2 * s3
+        st0 = s1 * st1
         out_r = tensor if (no_grad or not tensor.requires_grad) else tensor.detach()
-        al = (tensor.numel() < (1 << 30)
-              and ((tensor._storage_offset() | st0 | st1 | st2) & 7) == 0)
-        return out_r, (st0, st1, st2, st3), 0, al
-    if not tensor._transpose_view_axes():
-        return None
-    src = tensor._transpose_view_source()
-    if src is not None and isinstance(src, jt.Var) and src._storage_is_contiguous():
-        tdt = tensor.dtype
-        if ((src.dtype is tdt or src.dtype == tdt)
-                and src.placement_backend == tensor.placement_backend
-                and (src.device_id < 0 or tensor.device_id < 0 or src.device_id == tensor.device_id)):
+        al = ((s0 * st0) < (1 << 30) and ((tensor._storage_offset() | s3) & 7) == 0)
+        return out_r, (st0, st1, s3, 1), 0, al
+    # Fast path 3: general multi-step/sliced transpose view via `_transpose_view_source()`.
+    axes = tensor._transpose_view_axes()
+    if len(axes):
+        src = tensor._transpose_view_source()
+        if src is not None and src._storage_is_contiguous():
             src_off = src._storage_offset()
-            offset = tensor._storage_offset() - src_off
+            t_off = tensor._storage_offset()
+            if t_off == src_off and axes == _TRANSPOSE_0213:
+                ss = src.shape
+                if len(ss) == 4 and ss[0] == s0 and ss[1] == s2 and ss[2] == s1 and ss[3] == s3:
+                    st2 = s1 * s3
+                    st0 = s2 * st2
+                    out_r = src if (no_grad or not src.requires_grad) else src.detach()
+                    al = ((s0 * st0) < (1 << 30) and ((src_off | s3) & 7) == 0)
+                    return out_r, (st0, s3, st2, 1), 0, al
+            st0, st1, st2, st3 = tensor._storage_strides()
+            if st3 != 1 or st0 < 0 or st1 < 0 or st2 < 0:
+                return None
+            offset = t_off - src_off
             end = offset + (s0 - 1) * st0 + (s1 - 1) * st1 + (s2 - 1) * st2 + (s3 - 1)
             src_numel = src.numel()
             if offset >= 0 and end < src_numel:
@@ -291,7 +324,7 @@ def _dense_storage_layout_4d_bf16(tensor):
             if rvp in seen:
                 return None
             seen.add(rvp)
-            parent = root._view_base_object()
+            parent = root._storage_view_base_object()
             if not isinstance(parent, _Var):
                 if root.is_finished or not root._producer_is_view():
                     return None
@@ -2005,42 +2038,57 @@ def _bf16_mma_fa2_wide_forward_with_stats(
     ``[b, s, h, d]`` when the corresponding ``*_seq`` flag is True, else ``[b, h, s, d]``.
     ``out`` matches ``query.shape`` and ``stats`` is dense FP32 ``[b, h, lq, 1]``.
     """
+    q_shape = query.shape
+    k_shape = key.shape
     if q_seq:
-        b, lq, h, d = query.shape
-        qs0, qs1, qs2 = lq * h * d, d, h * d
+        b, lq, h, d = q_shape
     else:
-        b, h, lq, d = query.shape
-        qs0, qs1, qs2 = h * lq * d, lq * d, d
+        b, h, lq, d = q_shape
     if k_seq:
-        _, lk, kh, _ = key.shape
-        ks0, ks1, ks2 = lk * kh * d, d, kh * d
+        _, lk, kh, _ = k_shape
     else:
-        _, kh, lk, _ = key.shape
-        ks0, ks1, ks2 = kh * lk * d, lk * d, d
-    if v_seq:
-        vs0, vs1, vs2 = lk * kh * d, d, kh * d
+        _, kh, lk, _ = k_shape
+    scale_f = float(scale)
+    ckey = (d, b, h, kh, lq, lk, scale_f, bool(is_causal), bool(q_seq), bool(k_seq), bool(v_seq))
+    cached = _WIDE_FWD_STATS_CACHE.get(ckey)
+    if cached is not None:
+        header, src, stats_shape = cached
     else:
-        vs0, vs1, vs2 = kh * lk * d, lk * d, d
-    q_blocks = (lq + 31) // 32
-    bh = b * h
-    threads = 256 if d == 512 else 128
-    smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
-    scale_log2e = float(scale) * 1.4426950408889634
-    header = _bf16_mma_fa2_wide_header(
-        d, 1, bool(is_causal), bool(q_seq), aligned_qkv=True,
-        group_size=h // kh, window_size=0, return_stats=True)
-    src = _bf16_mma_fa2_wide_src(
-        d, bh, q_blocks, 1, threads, smem_bytes, True,
-        0, qs0, qs1, qs2, 0, ks0, ks1, ks2, 0, vs0, vs1, vs2,
-        h, lq, lk, scale_log2e, return_stats=True)
+        qs0, qs1, qs2 = (lq * h * d, d, h * d) if q_seq else (h * lq * d, lq * d, d)
+        ks0, ks1, ks2 = (lk * kh * d, d, kh * d) if k_seq else (kh * lk * d, lk * d, d)
+        vs0, vs1, vs2 = (lk * kh * d, d, kh * d) if v_seq else (kh * lk * d, lk * d, d)
+        q_blocks = (lq + 31) // 32
+        bh = b * h
+        threads = 256 if d == 512 else 128
+        smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
+        scale_log2e = scale_f * 1.4426950408889634
+        header = _bf16_mma_fa2_wide_header(
+            d, 1, bool(is_causal), bool(q_seq), aligned_qkv=True,
+            group_size=h // kh, window_size=0, return_stats=True)
+        src = _bf16_mma_fa2_wide_src(
+            d, bh, q_blocks, 1, threads, smem_bytes, True,
+            0, qs0, qs1, qs2, 0, ks0, ks1, ks2, 0, vs0, vs1, vs2,
+            h, lq, lk, scale_log2e, return_stats=True)
+        stats_shape = (b, h, lq, 1)
+        if len(_WIDE_FWD_STATS_CACHE) < 256:
+            _WIDE_FWD_STATS_CACHE[ckey] = (header, src, stats_shape)
     out, stats = jt.code(
-        [query.shape, (b, h, lq, 1)],
-        ["bfloat16", "float32"],
+        [q_shape, stats_shape],
+        [_BF16_NANO, _F32_NANO],
         [query, key, value],
         cuda_header=header,
         cuda_src=src,
     )
     return out, stats
+
+
+def _layouts_aligned(items):
+    for root, st, off in items:
+        if (root.numel() >= (1 << 30)
+                or (root._storage_offset() & 7)
+                or (off & 7) or (st[0] & 7) or (st[1] & 7) or (st[2] & 7)):
+            return False
+    return True
 
 
 def _bf16_mma_fa2_cuda(
@@ -2069,23 +2117,17 @@ def _bf16_mma_fa2_cuda(
     seq_major_out = (h > 1 and lq > 1)
     out_shape = (b, lq, h, d) if seq_major_out else (b, h, lq, d)
 
-    def _layouts_aligned(items):
-        for root, st, off in items:
-            if (root.numel() >= (1 << 30)
-                    or (root._storage_offset() & 7)
-                    or (off & 7) or (st[0] & 7) or (st[1] & 7) or (st[2] & 7)):
-                return False
-        return True
-
     if d in (128, 256, 512):
-        planner, _ = _get_packed_slice_helpers()
+        planner = _PACKED_SLICE_MOD[0]
+        if planner is None:
+            planner, _ = _get_packed_slice_helpers()
         no_planner = planner.get() is None
         no_grad_now = bool(jt.flags.no_grad)
         aligned_qkv = None
         if no_planner:
-            fq = _dense_storage_layout_4d_bf16_fast(query, no_grad_now)
-            fk = _dense_storage_layout_4d_bf16_fast(key, no_grad_now)
-            fv = _dense_storage_layout_4d_bf16_fast(value, no_grad_now)
+            fq = _dense_storage_layout_4d_bf16_fast(query, no_grad_now, (b, h, lq, d))
+            fk = _dense_storage_layout_4d_bf16_fast(key, no_grad_now, (b, kh, lk, d))
+            fv = _dense_storage_layout_4d_bf16_fast(value, no_grad_now, (b, kh, lk, d))
             if fq is not None and fk is not None and fv is not None:
                 qr, qs, qo, aq = fq
                 kr, ks, ko, ak = fk
@@ -2111,40 +2153,46 @@ def _bf16_mma_fa2_cuda(
                       | kr._storage_offset() | ko | ks[0] | ks[1] | ks[2]
                       | vr._storage_offset() | vo | vs[0] | vs[1] | vs[2]) & 7) == 0
             )
-        if not no_planner:
-            for r in (qr, kr, vr):
-                r.__dict__.pop("_jt_packed_4d_views", None)
+        for r in (qr, kr, vr):
+            rd = r.__dict__
+            if rd and "_jt_packed_4d_views" in rd:
+                del rd["_jt_packed_4d_views"]
+        ckey = (d, b, h, kh, lq, lk, bool(is_causal), seq_major_out, window_size,
+                scale_val, aligned_qkv, qo, qs, ko, ks, vo, vs)
+        cached = _WIDE_CODE_CACHE.get(ckey)
+        if cached is not None:
+            sk_wide, header, src = cached
         else:
-            for r in (qr, kr, vr):
-                if "_jt_packed_4d_views" in r.__dict__:
-                    del r.__dict__["_jt_packed_4d_views"]
-        q_blocks = (lq + 31) // 32
-        bh = b * h
-        sk_wide = 2 if (bh * q_blocks < 96 and lk >= 256) else 1
-        threads = 256 if d == 512 else 128
-        smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
-        header = _bf16_mma_fa2_wide_header(
-            d, sk_wide, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv,
-            group_size=group_size, window_size=window_size)
-        src = _bf16_mma_fa2_wide_src(
-            d, bh, q_blocks, sk_wide, threads, smem_bytes, aligned_qkv,
-            qo, qs[0], qs[1], qs[2], ko, ks[0], ks[1], ks[2], vo, vs[0], vs[1], vs[2],
-            h, lq, lk, scale_log2e)
+            q_blocks = (lq + 31) // 32
+            bh = b * h
+            sk_wide = 2 if (bh * q_blocks < 96 and lk >= 256) else 1
+            threads = 256 if d == 512 else 128
+            smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
+            header = _bf16_mma_fa2_wide_header(
+                d, sk_wide, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv,
+                group_size=group_size, window_size=window_size)
+            src = _bf16_mma_fa2_wide_src(
+                d, bh, q_blocks, sk_wide, threads, smem_bytes, aligned_qkv,
+                qo, qs[0], qs[1], qs[2], ko, ks[0], ks[1], ks[2], vo, vs[0], vs[1], vs[2],
+                h, lq, lk, scale_log2e)
+            if len(_WIDE_CODE_CACHE) < 256:
+                _WIDE_CODE_CACHE[ckey] = (sk_wide, header, src)
         if sk_wide == 1:
-            if _INFERENCE_CODE is not None and jt.flags.no_grad:
-                out = _INFERENCE_CODE(out_shape, "bfloat16", [qr, kr, vr], src, header)
+            if _INFERENCE_CODE is not None and no_grad_now:
+                out = _INFERENCE_CODE(out_shape, _BF16_NANO, [qr, kr, vr], src, header)
             else:
-                out = jt.code(out_shape, "bfloat16", [qr, kr, vr], cuda_header=header, cuda_src=src).stop_grad()
+                out = jt.code(out_shape, _BF16_NANO, [qr, kr, vr], cuda_header=header, cuda_src=src).stop_grad()
         else:
+            bh = b * h
             out, _, _ = jt.code(
                 [out_shape, (bh, sk_wide, lq, d), (bh, sk_wide, lq)],
-                ["bfloat16", "float32", "float32"],
+                [_BF16_NANO, _F32_NANO, _F32_NANO],
                 [qr, kr, vr],
                 cuda_header=header,
                 cuda_src=src,
             )
             out = out.stop_grad()
-        return jt.ops.transpose(out, (0, 2, 1, 3)) if seq_major_out else out
+        return jt.ops.transpose(out, _TRANSPOSE_0213) if seq_major_out else out
 
     # d == 64 path
     q_blocks = (lq + 63) // 64
@@ -2288,16 +2336,104 @@ def _bf16_mma_fa2_cuda(
     return jt.ops.transpose(out, (0, 2, 1, 3)) if seq_major_out else out
 
 
-def _bf16_mma_fa2_cuda_verified(query, key, value, is_causal=False, scale=None, enable_gqa=False):
+_WIDE_FAST_CACHE = {}
+_JT_FLAGS_FA = jt.flags
+
+
+def _fast_bf16_base_or_contig(tensor, s0, s1, s2, s3, dt, pb, dev, finished):
+    """Zero-allocation layout resolver returning ``(root, seq_major, aligned8)`` or ``None``.
+
+    Caller guarantees ``tensor`` is 4D with shape ``(s0, s1, s2, s3)``, dtype ``dt``,
+    placement_backend ``pb``, device_id ``dev``, and ``no_grad=True``.
+    """
+    if not finished and not tensor.is_finished and tensor._is_pending_contiguous():
+        return None
+    if s0 <= 0 or s1 <= 0 or s2 <= 0 or s3 <= 0:
+        return None
+    base = tensor._storage_view_base_object()
+    if base is not None and base._storage_is_contiguous():
+        bs = base.shape
+        if len(bs) == 4 and bs[0] == s0 and bs[1] == s2 and bs[2] == s1 and bs[3] == s3:
+            st2 = s1 * s3
+            st0 = s2 * st2
+            ts = tensor._storage_strides()
+            if ts[0] == st0 and ts[1] == s3 and ts[2] == st2 and ts[3] == 1:
+                b_off = base._storage_offset()
+                if tensor._storage_offset() == b_off and base.dtype == dt:
+                    al = ((s0 * st0) < (1 << 30) and ((b_off | s3) & 7) == 0)
+                    return base, True, al
+    if tensor._storage_is_contiguous():
+        al = ((s0 * s1 * s2 * s3) < (1 << 30) and ((tensor._storage_offset() | s3) & 7) == 0)
+        return tensor, False, al
+    return None
+
+
+def _bf16_mma_fa2_cuda_verified(query, key, value, is_causal=False, scale=None,
+                                enable_gqa=False, q_shape=None, k_shape=None,
+                                finished=False, q_dt=None, pb=None, dev=None):
+    if q_shape is None:
+        q_shape = query.shape
+    b, h, lq, d = q_shape
+    if (d == 128 or d == 256 or d == 512) and _INFERENCE_CODE is not None and _JT_FLAGS_FA.no_grad:
+        planner = _PACKED_SLICE_MOD[0]
+        if planner is None:
+            planner, _ = _get_packed_slice_helpers()
+        if planner.get() is None:
+            if k_shape is None:
+                k_shape = key.shape
+            kh, lk = k_shape[1], k_shape[2]
+            if q_dt is None:
+                q_dt = query.dtype
+                pb = query.placement_backend
+                dev = query.device_id
+            rq = _fast_bf16_base_or_contig(query, b, h, lq, d, q_dt, pb, dev, finished)
+            if rq is not None:
+                rk = _fast_bf16_base_or_contig(key, b, kh, lk, d, q_dt, pb, dev, finished)
+                if rk is not None:
+                    rv = _fast_bf16_base_or_contig(value, b, kh, lk, d, q_dt, pb, dev, finished)
+                    if rv is not None:
+                        qr, q_seq, aq = rq
+                        kr, k_seq, ak = rk
+                        vr, v_seq, av = rv
+                        al = aq and ak and av
+                        fkey = (d, b, h, kh, lq, lk, bool(is_causal), scale, q_seq, k_seq, v_seq, al)
+                        cached = _WIDE_FAST_CACHE.get(fkey)
+                        if cached is not None:
+                            sk_wide, header, src, out_shape, seq_major_out = cached
+                        else:
+                            seq_major_out = (h > 1 and lq > 1)
+                            q_blocks = (lq + 31) // 32
+                            bh = b * h
+                            sk_wide = 2 if (bh * q_blocks < 96 and lk >= 256) else 1
+                            scale_val = (1.0 / (d ** 0.5)) if scale is None else float(scale)
+                            qs0, qs1, qs2 = (lq * h * d, d, h * d) if q_seq else (h * lq * d, lq * d, d)
+                            ks0, ks1, ks2 = (lk * kh * d, d, kh * d) if k_seq else (kh * lk * d, lk * d, d)
+                            vs0, vs1, vs2 = (lk * kh * d, d, kh * d) if v_seq else (kh * lk * d, lk * d, d)
+                            threads = 256 if d == 512 else 128
+                            smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
+                            header = _bf16_mma_fa2_wide_header(
+                                d, sk_wide, bool(is_causal), seq_major_out, aligned_qkv=al,
+                                group_size=h // kh, window_size=0)
+                            src = _bf16_mma_fa2_wide_src(
+                                d, bh, q_blocks, sk_wide, threads, smem_bytes, al,
+                                0, qs0, qs1, qs2, 0, ks0, ks1, ks2, 0, vs0, vs1, vs2,
+                                h, lq, lk, scale_val * 1.4426950408889634)
+                            out_shape = (b, lq, h, d) if seq_major_out else q_shape
+                            if len(_WIDE_FAST_CACHE) < 256:
+                                _WIDE_FAST_CACHE[fkey] = (sk_wide, header, src, out_shape, seq_major_out)
+                        if sk_wide == 1:
+                            out = _INFERENCE_CODE(out_shape, _BF16_NANO, [qr, kr, vr], src, header)
+                            return out._storage_permute(_TRANSPOSE_0213) if seq_major_out else out
     return _bf16_mma_fa2_cuda(
         query, key, value, attn_mask=None, dropout_p=0.0,
         is_causal=is_causal, scale=scale, enable_gqa=enable_gqa, _verified=True)
 
 
-def _bf16_mma_fa2_gqa_cuda_verified(query, key, value, is_causal=False, scale=None, enable_gqa=True):
-    return _bf16_mma_fa2_cuda(
-        query, key, value, attn_mask=None, dropout_p=0.0,
-        is_causal=is_causal, scale=scale, enable_gqa=True, _verified=True)
+def _bf16_mma_fa2_gqa_cuda_verified(query, key, value, is_causal=False, scale=None,
+                                    enable_gqa=True, q_shape=None, k_shape=None,
+                                    finished=False, q_dt=None, pb=None, dev=None):
+    return _bf16_mma_fa2_cuda_verified(
+        query, key, value, is_causal, scale, True, q_shape, k_shape, finished, q_dt, pb, dev)
 
 
 _bf16_mma_fa2_cuda._jt_fast_verified = _bf16_mma_fa2_cuda_verified

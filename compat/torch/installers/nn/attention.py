@@ -46,7 +46,12 @@ _IS_PURE_CUDA_BUILD = (not jt.compiler.has_rocm) and (not jt.compiler.has_acl)
 _NATIVE_DISPATCH_CONTEXT = _dispatch_module._NATIVE_DISPATCH_CONTEXT
 
 
-_NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
+_F32_NANO = jt.core.NanoString("float32")
+_BF16_NANO = jt.core.NanoString("bfloat16")
+_F16_NANO = jt.core.NanoString("float16")
+_NANO_STRING_TYPE = type(_F32_NANO)
+_CUDA_BACKENDS_CACHE = [None]
+_LAST_TOKEN_CACHE = [None, None, None, None]
 
 
 def _fast_dt_str(dt):
@@ -468,12 +473,13 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
     k_dt = q_dt if (key.dtype is q_raw_dt or key.dtype == q_raw_dt) else _fast_dt_str(key.dtype)
     v_dt = q_dt if (value.dtype is q_raw_dt or value.dtype == q_raw_dt) else _fast_dt_str(value.dtype)
     min_scores = loader.training_min_scores() if training else 0
+    det = jt.core.backend_deterministic_algorithms_enabled() if training else False
     return (training, tuple(query.shape), tuple(key.shape), tuple(value.shape),
             q_dt, k_dt, v_dt, mask, bool(is_causal),
             None if scale is None else float(scale), jt.flags.device_id,
             query.placement_backend, query.device_id,
             bool(enable_gqa), _dispatch_state[0].generation, token,
-            _sdpa_flash_float32_cast_target(), min_scores)
+            _sdpa_flash_float32_cast_target(), min_scores, det)
 
 
 _flash_loader = [None]
@@ -634,7 +640,7 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     if route_key is not None:
         route = _ROUTES.get(route_key)
         if route is not None:
-            miss, kernel = route
+            miss, kernel, _ = route
             # The ROCm grouped route was selected on the original compact
             # operands before the ordinary fused path's QKV peeling. Keep
             # the cached call on the same inputs as its first call.
@@ -680,7 +686,7 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
                 scale=scale, enable_gqa=enable_gqa, **precision_options)
             if cudnn_out is not None:
                 if route_key is not None and len(_ROUTES) < 256:
-                    _ROUTES[route_key] = ("hopper_cudnn", cudnn_kernel)
+                    _ROUTES[route_key] = ("hopper_cudnn", cudnn_kernel, getattr(cudnn_kernel, "_jt_fast_verified", None))
                 return cudnn_out
     _LAST_MISS[0] = None
     flash = _try_flash_scaled_dot_product_attention(
@@ -715,12 +721,15 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     kernel = (_NATIVE_LAST_GROUPED if enable_gqa else _NATIVE_LAST_FUSED)[0]
     if route_key is not None and kernel is not None \
             and miss in ("mask", "no_backend", "dtype", "head_dim", "no_training_backend", "short_training_math") and len(_ROUTES) < 256:
-        _ROUTES[route_key] = (miss, kernel)
+        _ROUTES[route_key] = (miss, kernel, getattr(kernel, "_jt_fast_verified", None))
     return out
 
 
 def _all_sdp_backends_default_enabled():
-    cuda = _get_cuda_backends()
+    cuda = _CUDA_BACKENDS_CACHE[0]
+    if cuda is None:
+        cuda = _get_cuda_backends()
+        _CUDA_BACKENDS_CACHE[0] = cuda
     if (cuda.flash_sdp_enabled is _DEF_FLASH_SDP
             and cuda.mem_efficient_sdp_enabled is _DEF_MEM_EFF_SDP
             and cuda.math_sdp_enabled is _DEF_MATH_SDP
@@ -731,6 +740,10 @@ def _all_sdp_backends_default_enabled():
                 and _SDP_BACKEND_FLAGS["cudnn"])
     return (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
             and cuda.math_sdp_enabled() and cuda.cudnn_sdp_enabled())
+
+
+_JT_FLAGS = jt.flags
+_DET_ALGOS_FN = jt.core.backend_deterministic_algorithms_enabled
 
 
 def scaled_dot_product_attention(query, key, value, attn_mask=None,
@@ -748,74 +761,132 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             vtype = _VAR_TYPE_CACHE[0] = get_install_context(jt).state.get("Var")
         if (not ac_state.order
                 and type(query) is vtype and type(key) is vtype and type(value) is vtype
-                and jt.flags.use_cuda and not jt.flags.amp_reg
+                and _JT_FLAGS.use_cuda and not _JT_FLAGS.amp_reg
                 and _dispatch_module.dispatch_context is _NATIVE_DISPATCH_CONTEXT
-                and (scale is None or type(scale) in (int, float))):
+                and (scale is None or type(scale) is float or type(scale) is int)):
             pb = query.placement_backend
             dev = query.device_id
             if ((pb == 1 or (pb == -1 and _IS_PURE_CUDA_BUILD))
                     and key.placement_backend == pb and value.placement_backend == pb
                     and key.device_id == dev and value.device_id == dev):
-                q_shape = tuple(query.shape)
-                if (len(q_shape) != 4 or q_shape[2] != 1) and _all_sdp_backends_default_enabled():
-                    static_cache, f32_cast = _sdpa_env_flags()
+                q_raw_sh = query.shape
+                q_shape = tuple(q_raw_sh)
+                cuda_b = _CUDA_BACKENDS_CACHE[0]
+                if cuda_b is None:
+                    cuda_b = _get_cuda_backends()
+                    _CUDA_BACKENDS_CACHE[0] = cuda_b
+                if (len(q_shape) != 4 or q_shape[2] != 1) and (
+                    (_SDP_BACKEND_FLAGS["flash"] and _SDP_BACKEND_FLAGS["mem_efficient"]
+                     and _SDP_BACKEND_FLAGS["math"] and _SDP_BACKEND_FLAGS["cudnn"])
+                    if (cuda_b.flash_sdp_enabled is _DEF_FLASH_SDP
+                        and cuda_b.mem_efficient_sdp_enabled is _DEF_MEM_EFF_SDP
+                        and cuda_b.math_sdp_enabled is _DEF_MATH_SDP
+                        and cuda_b.cudnn_sdp_enabled is _DEF_CUDNN_SDP)
+                    else (cuda_b.flash_sdp_enabled() and cuda_b.mem_efficient_sdp_enabled()
+                          and cuda_b.math_sdp_enabled() and cuda_b.cudnn_sdp_enabled())
+                ):
+                    if _ENV_STATE["watching"] and _SDPA_ENV_CACHE[0] == _ENV_STATE["epoch"]:
+                        static_cache, f32_cast = _SDPA_ENV_CACHE[1], _SDPA_ENV_CACHE[2]
+                    else:
+                        static_cache, f32_cast = _sdpa_env_flags()
                     if not static_cache:
                         if enable_gqa or (key._producer_name() != "reshape"
                                           and value._producer_name() != "reshape"):
                             loader = _flash_loader[0]
                             if loader is not None:
-                                ep_state = getattr(loader, "_BACKEND_ENV_EPOCH_STATE", None)
-                                if ep_state is not None and ep_state.get("reliable"):
-                                    token = (loader._BACKEND_MODULE_INCARNATION,
-                                             loader._BACKEND_LOAD_GENERATION,
-                                             ep_state["epoch"])
+                                ep_state = loader._BACKEND_ENV_EPOCH_STATE
+                                if ep_state.get("reliable"):
+                                    inc = loader._BACKEND_MODULE_INCARNATION
+                                    gen = loader._BACKEND_LOAD_GENERATION
+                                    ep = ep_state["epoch"]
+                                    if (_LAST_TOKEN_CACHE[0] == inc and _LAST_TOKEN_CACHE[1] == gen
+                                            and _LAST_TOKEN_CACHE[2] == ep):
+                                        token = _LAST_TOKEN_CACHE[3]
+                                    else:
+                                        token = (inc, gen, ep)
+                                        _LAST_TOKEN_CACHE[0] = inc
+                                        _LAST_TOKEN_CACHE[1] = gen
+                                        _LAST_TOKEN_CACHE[2] = ep
+                                        _LAST_TOKEN_CACHE[3] = token
                                 else:
                                     token = loader.backend_cache_token()
                             else:
                                 token = None
                             if token is not None:
                                 training = (
-                                    (not jt.flags.no_grad)
+                                    (not _JT_FLAGS.no_grad)
                                     and (query.requires_grad or key.requires_grad or value.requires_grad)
                                 )
                                 q_raw_dt = query.dtype
-                                q_dt = _fast_dt_str(q_raw_dt)
-                                k_dt = q_dt if (key.dtype is q_raw_dt or key.dtype == q_raw_dt) else _fast_dt_str(key.dtype)
-                                v_dt = q_dt if (value.dtype is q_raw_dt or value.dtype == q_raw_dt) else _fast_dt_str(value.dtype)
-                                min_scores = loader.training_min_scores() if training else 0
+                                if q_raw_dt == _BF16_NANO:
+                                    q_dt = "bfloat16"
+                                elif q_raw_dt == _F16_NANO:
+                                    q_dt = "float16"
+                                elif q_raw_dt == _F32_NANO:
+                                    q_dt = "float32"
+                                else:
+                                    q_dt = str(q_raw_dt) if type(q_raw_dt) is _NANO_STRING_TYPE else _fast_dt_str(q_raw_dt)
+                                k_dt = q_dt if (key.dtype == q_raw_dt) else _fast_dt_str(key.dtype)
+                                v_dt = q_dt if (value.dtype == q_raw_dt) else _fast_dt_str(value.dtype)
+                                if training:
+                                    min_scores = loader.training_min_scores()
+                                    det = _DET_ALGOS_FN()
+                                else:
+                                    min_scores = 0
+                                    det = False
+                                k_raw_sh = key.shape
+                                k_shape = q_shape if k_raw_sh == q_raw_sh else tuple(k_raw_sh)
+                                v_shape = k_shape if value.shape == k_raw_sh else tuple(value.shape)
                                 route_key = (
-                                    training, q_shape, tuple(key.shape), tuple(value.shape),
+                                    training, q_shape, k_shape, v_shape,
                                     q_dt, k_dt, v_dt, None, bool(is_causal),
                                     None if scale is None else float(scale),
-                                    jt.flags.device_id, pb, dev,
+                                    _JT_FLAGS.device_id, pb, dev,
                                     bool(enable_gqa), _dispatch_state[0].generation, token,
-                                    f32_cast, min_scores,
+                                    f32_cast, min_scores, det,
                                 )
                                 route = _ROUTES.get(route_key)
                                 if route is not None:
-                                    miss, kernel = route
-                                    if training or (query.is_finished and key.is_finished and value.is_finished):
-                                        pq, pk, pv, pscale = query, key, value, scale
+                                    miss, kernel, fast_kernel = route
+                                    all_fin = (not training) and query.is_finished and key.is_finished and value.is_finished
+                                    if training or all_fin:
+                                        if fast_kernel is not None:
+                                            out = fast_kernel(query, key, value, is_causal,
+                                                              scale, enable_gqa,
+                                                              q_shape, k_shape, all_fin,
+                                                              q_raw_dt, pb, dev)
+                                        elif enable_gqa:
+                                            out = kernel(query, key, value, attn_mask=None, dropout_p=0.0,
+                                                         is_causal=is_causal, scale=scale, enable_gqa=True)
+                                        elif q_dt == "bfloat16":
+                                            out = kernel(query, key, value, attn_mask=None, dropout_p=0.0,
+                                                         is_causal=is_causal, scale=scale,
+                                                         enable_gqa=False, allow_reduced_precision=True)
+                                        else:
+                                            out = kernel(query, key, value, attn_mask=None, dropout_p=0.0,
+                                                         is_causal=is_causal, scale=scale, enable_gqa=False)
                                     else:
                                         pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
-                                    fast_kernel = getattr(kernel, "_jt_fast_verified", None)
-                                    if fast_kernel is not None and pq is query and pk is key and pv is value:
-                                        out = fast_kernel(pq, pk, pv, is_causal=is_causal,
-                                                          scale=pscale, enable_gqa=enable_gqa)
-                                    elif enable_gqa:
-                                        out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
-                                                     is_causal=is_causal, scale=pscale,
-                                                     enable_gqa=True)
-                                    elif q_dt == "bfloat16":
-                                        out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
-                                                     is_causal=is_causal, scale=pscale,
-                                                     enable_gqa=False, allow_reduced_precision=True)
-                                    else:
-                                        out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
-                                                     is_causal=is_causal, scale=pscale,
-                                                     enable_gqa=False)
+                                        if fast_kernel is not None and pq is query and pk is key and pv is value:
+                                            out = fast_kernel(pq, pk, pv, is_causal=is_causal,
+                                                              scale=pscale, enable_gqa=enable_gqa)
+                                        elif enable_gqa:
+                                            out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                                                         is_causal=is_causal, scale=pscale, enable_gqa=True)
+                                        elif q_dt == "bfloat16":
+                                            out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                                                         is_causal=is_causal, scale=pscale,
+                                                         enable_gqa=False, allow_reduced_precision=True)
+                                        else:
+                                            out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                                                         is_causal=is_causal, scale=pscale, enable_gqa=False)
                                     if out is not None:
-                                        _sdpa_flash_miss(miss)
+                                        if _SDPA_SERVICE_CACHE[0] is jt.runtime:
+                                            misses = _SDPA_SERVICE_CACHE[1]["stats"]["misses"]
+                                            misses[miss] = misses.get(miss, 0) + 1
+                                            _LAST_MISS[0] = miss
+                                        else:
+                                            _sdpa_flash_miss(miss)
                                         return out
                                     del _ROUTES[route_key]
     causal_alignment = kw.pop("_causal_alignment", "top_left")
