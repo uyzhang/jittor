@@ -826,10 +826,15 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                     q_dt = "float32"
                                 else:
                                     q_dt = str(q_raw_dt) if type(q_raw_dt) is _NANO_STRING_TYPE else _fast_dt_str(q_raw_dt)
-                                k_dt = q_dt if (key.dtype == q_raw_dt) else _fast_dt_str(key.dtype)
-                                v_dt = q_dt if (value.dtype == q_raw_dt) else _fast_dt_str(value.dtype)
+                                k_raw_dt = key.dtype
+                                v_raw_dt = value.dtype
+                                k_dt = q_dt if (k_raw_dt is q_raw_dt or k_raw_dt == q_raw_dt) else _fast_dt_str(k_raw_dt)
+                                v_dt = q_dt if (v_raw_dt is q_raw_dt or v_raw_dt == q_raw_dt) else _fast_dt_str(v_raw_dt)
                                 if training:
-                                    min_scores = loader.training_min_scores()
+                                    if _ENV_STATE["watching"] and loader._TRAINING_MIN_SCORES_CACHE[0] == _ENV_STATE["epoch"]:
+                                        min_scores = loader._TRAINING_MIN_SCORES_CACHE[1]
+                                    else:
+                                        min_scores = loader.training_min_scores()
                                     det = _DET_ALGOS_FN()
                                 else:
                                     min_scores = 0
@@ -839,10 +844,12 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                 v_shape = k_shape if value.shape == k_raw_sh else tuple(value.shape)
                                 route_key = (
                                     training, q_shape, k_shape, v_shape,
-                                    q_dt, k_dt, v_dt, None, bool(is_causal),
-                                    None if scale is None else float(scale),
+                                    q_dt, k_dt, v_dt, None,
+                                    is_causal if type(is_causal) is bool else bool(is_causal),
+                                    None if scale is None else (scale if type(scale) is float else float(scale)),
                                     _JT_FLAGS.device_id, pb, dev,
-                                    bool(enable_gqa), _dispatch_state[0].generation, token,
+                                    enable_gqa if type(enable_gqa) is bool else bool(enable_gqa),
+                                    _dispatch_state[0].generation, token,
                                     f32_cast, min_scores, det,
                                 )
                                 route = _ROUTES.get(route_key)

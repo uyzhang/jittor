@@ -1427,6 +1427,8 @@ def _fa2_ampere_ada_available():
 
 
 _FA2_WIDE_FWD_STATS = [None]
+_FA2_EAGER_FWD = [None]
+_FA2_PLAIN_TYPE = [None]
 _FA2_D128_BWD = [None]
 _STEP_CAPTURE_MOD = [None]
 _GRAPH_CAP_ACTIVE = jt.core.graph_capture_active
@@ -1721,6 +1723,26 @@ class _CudnnAttention(jt.Function):
             if (is_bf16 and d == 128 and _fa2_ampere_ada_available()
                     and sq >= 128 and skv >= 128 and b * h * ((sq + 31) // 32) >= 96
                     and b * h * sq * 128 < (1 << 30) and b * hk * skv * 128 < (1 << 30)):
+                efn = _FA2_EAGER_FWD[0]
+                if efn is None:
+                    from .fa2_bwd_cuda import (
+                        fa2_d128_eager_fwd_bf16 as efn,
+                        _plain_tensor_type as ptfn,
+                    )
+                    _FA2_EAGER_FWD[0] = efn
+                    _FA2_PLAIN_TYPE[0] = ptfn
+                eager_res = efn(
+                    q_phys, k_phys, v_phys, scale, causal,
+                    q_seq, k_seq, v_seq, q_seq, True,
+                    _FA2_PLAIN_TYPE[0](query), (b, h, sq, hk, skv),
+                )
+                if eager_res is not None:
+                    out, stats = eager_res
+                    out.start_grad()
+                    self._bwd_fast_d128 = (b, h, sq, hk, skv, q_seq, k_seq, v_seq)
+                    self._fast_3arg = True
+                    self.saved = (q_phys, k_phys, v_phys, out, stats, None, None, None, False)
+                    return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
                 fn = _FA2_WIDE_FWD_STATS[0]
                 if fn is None:
                     from .flash_attention_cuda import _bf16_mma_fa2_wide_forward_with_stats as fn
@@ -1783,6 +1805,24 @@ class _CudnnAttention(jt.Function):
                     and query.numel() < (1 << 30)
                     and key.numel() < (1 << 30)
                     and value.numel() < (1 << 30)):
+                efn = _FA2_EAGER_FWD[0]
+                if efn is None:
+                    from .fa2_bwd_cuda import (
+                        fa2_d128_eager_fwd_bf16 as efn,
+                        _plain_tensor_type as ptfn,
+                    )
+                    _FA2_EAGER_FWD[0] = efn
+                    _FA2_PLAIN_TYPE[0] = ptfn
+                eager_res = efn(
+                    query, key, value, scale, causal,
+                    q_seq, k_seq, v_seq, q_seq, True,
+                    _FA2_PLAIN_TYPE[0](query), (b, h, sq, hk, skv),
+                )
+                if eager_res is not None:
+                    out, stats = eager_res
+                    out.start_grad()
+                    self.saved = (query, key, value, out, stats, bias, None, None, False)
+                    return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
                 fn = _FA2_WIDE_FWD_STATS[0]
                 if fn is None:
                     from .flash_attention_cuda import _bf16_mma_fa2_wide_forward_with_stats as fn
@@ -1871,11 +1911,14 @@ class _CudnnAttention(jt.Function):
                 query, key, value, out, go_phys, stats, self.scale, self.causal,
                 bwd_layout, bias, aligned=True)
         if q_seq:
-            grad_query = jt.ops.transpose(grad_query, _TRANSPOSE_0213)
+            grad_query = (grad_query._storage_permute(_TRANSPOSE_0213)
+                          if grad_query.is_finished else jt.ops.transpose(grad_query, _TRANSPOSE_0213))
         if k_seq:
-            grad_key = jt.ops.transpose(grad_key, _TRANSPOSE_0213)
+            grad_key = (grad_key._storage_permute(_TRANSPOSE_0213)
+                        if grad_key.is_finished else jt.ops.transpose(grad_key, _TRANSPOSE_0213))
         if v_seq:
-            grad_value = jt.ops.transpose(grad_value, _TRANSPOSE_0213)
+            grad_value = (grad_value._storage_permute(_TRANSPOSE_0213)
+                          if grad_value.is_finished else jt.ops.transpose(grad_value, _TRANSPOSE_0213))
         if self._fast_3arg:
             return grad_query, grad_key, grad_value
         return grad_query, grad_key, grad_value, None, None, None, None
@@ -2281,6 +2324,8 @@ def _fast_training_phys_resolve(t, shape, dt=None, pb=None, dev=None):
     if td and (td.get("_jittor_gradient_hooks") or td.get("_backward_hooks")
                or td.get("_retains_grad") or td.get("retains_grad")):
         return None, False
+    if t._storage_is_contiguous() and not t._storage_offset():
+        return t, False
     s0, s1, s2, s3 = shape
     base = t._storage_view_base_object()
     if base is not None and base._storage_is_contiguous():
@@ -2295,8 +2340,6 @@ def _fast_training_phys_resolve(t, shape, dt=None, pb=None, dev=None):
                     dt = t.dtype
                 if base.dtype == dt:
                     return base, True
-    if t._storage_is_contiguous() and not t._storage_offset():
-        return t, False
     if t._transpose_view_axes() == _TRANSPOSE_0213:
         src = t._transpose_view_source()
         if (src is not None and src._storage_is_contiguous()

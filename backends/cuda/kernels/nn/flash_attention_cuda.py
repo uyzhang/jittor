@@ -2337,6 +2337,8 @@ def _bf16_mma_fa2_cuda(
 
 
 _WIDE_FAST_CACHE = {}
+_FA2_EAGER_FWD_INF = [None]
+_FA2_PLAIN_TYPE_INF = [None]
 _JT_FLAGS_FA = jt.flags
 
 
@@ -2422,6 +2424,24 @@ def _bf16_mma_fa2_cuda_verified(query, key, value, is_causal=False, scale=None,
                             if len(_WIDE_FAST_CACHE) < 256:
                                 _WIDE_FAST_CACHE[fkey] = (sk_wide, header, src, out_shape, seq_major_out)
                         if sk_wide == 1:
+                            if d == 128 and al:
+                                efn = _FA2_EAGER_FWD_INF[0]
+                                if efn is None:
+                                    from .fa2_bwd_cuda import (
+                                        fa2_d128_eager_fwd_bf16 as efn,
+                                        _plain_tensor_type as ptfn,
+                                    )
+                                    _FA2_EAGER_FWD_INF[0] = efn
+                                    _FA2_PLAIN_TYPE_INF[0] = ptfn
+                                scale_v = (1.0 / (d ** 0.5)) if scale is None else float(scale)
+                                eager_res = efn(
+                                    qr, kr, vr, scale_v, bool(is_causal),
+                                    q_seq, k_seq, v_seq, seq_major_out, False,
+                                    _FA2_PLAIN_TYPE_INF[0](query), (b, h, lq, kh, lk),
+                                )
+                                if eager_res is not None:
+                                    out = eager_res[0]
+                                    return out._storage_permute(_TRANSPOSE_0213) if seq_major_out else out
                             out = _INFERENCE_CODE(out_shape, _BF16_NANO, [qr, kr, vr], src, header)
                             return out._storage_permute(_TRANSPOSE_0213) if seq_major_out else out
     return _bf16_mma_fa2_cuda(

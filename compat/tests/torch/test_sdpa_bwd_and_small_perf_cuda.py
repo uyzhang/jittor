@@ -86,6 +86,10 @@ class TestSdpaBwdAndSmallPerfCuda(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(1234)
 
+    def tearDown(self):
+        from jittor.backends.cuda.kernels.nn import cudnn_attention_cuda as ca
+        ca._MASK_TERMS.clear()
+
     def _assert_fwd_bwd_parity(
         self, b, hq, hkv, sq, skv, dtype, is_causal,
         q_bshd=True, k_bshd=True, v_bshd=True, do_bshd=False,
@@ -365,6 +369,233 @@ class TestSdpaBwdAndSmallPerfCuda(unittest.TestCase):
         end_mem = torch.cuda.memory_allocated()
         self.assertEqual(end_mem - base_mem, 0)
 
+
+    def test_eager_fa2_d128_direct_hits_parameter_and_backward_dot_api(self):
+        if not (80 <= _sm_arch() < 90):
+            self.skipTest("SM80/SM89 required for native eager FA2 D=128")
+        from jittor.backends.cuda.kernels.nn import fa2_bwd_cuda as fb
+
+        mod = fb._load_eager_module()
+        self.assertIsNotNone(mod)
+        self.assertTrue(mod.stream_hooks_ready())
+
+        # Warm routes first so _ROUTES fast path is active
+        q, k, v = _make_qkv(1, 16, 8, 512, 512, 128, torch.bfloat16, False, False, False, True)
+        do = torch.randn(1, 16, 512, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        jt.sync_all(True)
+        for _ in range(2):
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            torch.autograd.grad(o, (q, k, v), do)
+            jt.sync_all(True)
+
+        fwd_hits = [0]
+        bwd_hits = [0]
+        orig_fwd = fb._EAGER_LAUNCH_FWD[0]
+        orig_bwd = fb._EAGER_LAUNCH_BWD[0]
+
+        def _wrap_fwd(*a):
+            res = orig_fwd(*a)
+            if res:
+                fwd_hits[0] += 1
+            return res
+
+        def _wrap_bwd(*a):
+            res = orig_bwd(*a)
+            if res:
+                bwd_hits[0] += 1
+            return res
+
+        try:
+            fb._EAGER_LAUNCH_FWD[0] = _wrap_fwd
+            fb._EAGER_LAUNCH_BWD[0] = _wrap_bwd
+
+            # 1) Training eager fwd + bwd (SPLIT_M=2 GQA causal, BHSD)
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            dq, dk, dv = torch.autograd.grad(o, (q, k, v), do)
+            jt.sync_all(True)
+            self.assertGreaterEqual(fwd_hits[0], 1)
+            self.assertGreaterEqual(bwd_hits[0], 1)
+            self.assertIs(type(o), torch.Tensor)
+            self.assertIs(type(dq), torch.Tensor)
+            ro, rdq, rdk, rdv = _fp64_sdpa_fwd_bwd(q, k, v, do, True)
+            for actual, ref in ((o, ro), (dq, rdq), (dk, rdk), (dv, rdv)):
+                self.assertLess(_rel_err(actual, ref), 0.025)
+
+            # 2) Inference eager fwd (return_stats=False, BSHD & BHSD)
+            fwd_before = fwd_hits[0]
+            with torch.no_grad():
+                qi, ki, vi = _make_qkv(1, 16, 8, 512, 512, 128, torch.bfloat16, False, False, False, False)
+                jt.sync_all(True)
+                for _ in range(2):
+                    oi = F.scaled_dot_product_attention(qi, ki, vi, is_causal=True, enable_gqa=True)
+                jt.sync_all(True)
+            self.assertGreater(fwd_hits[0], fwd_before)
+            self.assertIs(type(oi), torch.Tensor)
+            roi, _, _, _ = _fp64_sdpa_fwd_bwd(qi, ki, vi, do, True)
+            self.assertLess(_rel_err(oi, roi), 0.025)
+
+            # 3) torch.nn.Parameter inputs + .backward() API -> outputs must be plain torch.Tensor
+            qp = torch.nn.Parameter((torch.randn(1, 16, 512, 128, device="cuda", dtype=torch.bfloat16) * 0.5).detach())
+            kp = torch.nn.Parameter((torch.randn(1, 8, 512, 128, device="cuda", dtype=torch.bfloat16) * 0.5).detach())
+            vp = torch.nn.Parameter((torch.randn(1, 8, 512, 128, device="cuda", dtype=torch.bfloat16) * 0.5).detach())
+            jt.sync_all(True)
+            op = F.scaled_dot_product_attention(qp, kp, vp, is_causal=True, enable_gqa=True)
+            self.assertIs(type(op), torch.Tensor)
+            self.assertNotIsInstance(op, torch.nn.Parameter)
+            (op * do).sum().backward()
+            jt.sync_all(True)
+            self.assertIs(type(qp.grad), torch.Tensor)
+            rop, rdqp, rdkp, rdvp = _fp64_sdpa_fwd_bwd(qp, kp, vp, do, True)
+            self.assertLess(_rel_err(op, rop), 0.025)
+            self.assertLess(_rel_err(qp.grad, rdqp), 0.025)
+            self.assertLess(_rel_err(kp.grad, rdkp), 0.025)
+            self.assertLess(_rel_err(vp.grad, rdvp), 0.025)
+
+            # 4) Partial requires_grad (only Q requires grad; K/V frozen)
+            kf = kp.detach()
+            vf = vp.detach()
+            qp.grad = None
+            jt.sync_all(True)
+            op_part = F.scaled_dot_product_attention(qp, kf, vf, is_causal=True, enable_gqa=True)
+            self.assertTrue(op_part.requires_grad)
+            (dq_only,) = torch.autograd.grad(op_part, (qp,), do)
+            jt.sync_all(True)
+            self.assertLess(_rel_err(dq_only, rdqp), 0.025)
+        finally:
+            fb._EAGER_LAUNCH_FWD[0] = orig_fwd
+            fb._EAGER_LAUNCH_BWD[0] = orig_bwd
+
+    def test_eager_fallback_on_unfinished_inputs_offset_keep_graph_and_user_stream(self):
+        if not (80 <= _sm_arch() < 90):
+            self.skipTest("SM80/SM89 required for native eager FA2 D=128")
+        from jittor.backends.cuda.kernels.nn import fa2_bwd_cuda as fb
+
+        # Warm eager module
+        self.assertIsNotNone(fb._load_eager_module())
+
+        q0, k0, v0 = _make_qkv(1, 16, 8, 512, 512, 128, torch.bfloat16, False, False, False, True)
+        do = torch.randn(1, 16, 512, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        jt.sync_all(True)
+
+        # 1) Unfinished lazy inputs fall back cleanly to jt.code with exact parity
+        q_lazy = (q0 + 0.0).detach().requires_grad_(True)
+        k_lazy = (k0 + 0.0).detach().requires_grad_(True)
+        v_lazy = (v0 + 0.0).detach().requires_grad_(True)
+        o_lazy = F.scaled_dot_product_attention(q_lazy, k_lazy, v_lazy, is_causal=True, enable_gqa=True)
+        dq_l, dk_l, dv_l = torch.autograd.grad(o_lazy, (q_lazy, k_lazy, v_lazy), do)
+        jt.sync_all(True)
+        ro, rdq, rdk, rdv = _fp64_sdpa_fwd_bwd(q0, k0, v0, do, True)
+        for actual, ref in ((o_lazy, ro), (dq_l, rdq), (dk_l, rdk), (dv_l, rdv)):
+            self.assertLess(_rel_err(actual, ref), 0.025)
+
+        # 2) Non-zero storage offset slice falls back cleanly
+        q_big = torch.randn(1, 16, 544, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        k_big = torch.randn(1, 8, 544, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        v_big = torch.randn(1, 8, 544, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        jt.sync_all(True)
+        q_off = q_big[:, :, 16:528, :].detach().requires_grad_(True)
+        k_off = k_big[:, :, 16:528, :].detach().requires_grad_(True)
+        v_off = v_big[:, :, 16:528, :].detach().requires_grad_(True)
+        o_off = F.scaled_dot_product_attention(q_off, k_off, v_off, is_causal=True, enable_gqa=True)
+        dq_o, dk_o, dv_o = torch.autograd.grad(o_off, (q_off, k_off, v_off), do)
+        jt.sync_all(True)
+        ro2, rdq2, rdk2, rdv2 = _fp64_sdpa_fwd_bwd(q_off, k_off, v_off, do, True)
+        for actual, ref in ((o_off, ro2), (dq_o, rdq2), (dk_o, rdk2), (dv_o, rdv2)):
+            self.assertLess(_rel_err(actual, ref), 0.025)
+
+        # 3) Custom user torch.cuda.Stream bypasses eager launch safely (enter_eager_stream returns False)
+        orig_fwd = fb._EAGER_LAUNCH_FWD[0]
+        orig_bwd = fb._EAGER_LAUNCH_BWD[0]
+        stream_eager_ok = [0]
+
+        def _chk_fwd(*a):
+            r = orig_fwd(*a)
+            if r:
+                stream_eager_ok[0] += 1
+            return r
+
+        def _chk_bwd(*a):
+            r = orig_bwd(*a)
+            if r:
+                stream_eager_ok[0] += 1
+            return r
+
+        try:
+            fb._EAGER_LAUNCH_FWD[0] = _chk_fwd
+            fb._EAGER_LAUNCH_BWD[0] = _chk_bwd
+            user_stream = torch.cuda.Stream()
+            with torch.cuda.stream(user_stream):
+                o_s = F.scaled_dot_product_attention(q0, k0, v0, is_causal=True, enable_gqa=True)
+                dq_s, dk_s, dv_s = torch.autograd.grad(o_s, (q0, k0, v0), do)
+            user_stream.synchronize()
+            jt.sync_all(True)
+            self.assertEqual(stream_eager_ok[0], 0)
+            for actual, ref in ((o_s, ro), (dq_s, rdq), (dk_s, rdk), (dv_s, rdv)):
+                self.assertLess(_rel_err(actual, ref), 0.025)
+
+            # 4) keep_graph=1 bypasses eager launch cleanly
+            with jt.flag_scope(keep_graph=1):
+                o_kg = F.scaled_dot_product_attention(q0, k0, v0, is_causal=True, enable_gqa=True)
+                dq_kg, dk_kg, dv_kg = torch.autograd.grad(o_kg, (q0, k0, v0), do)
+                jt.sync_all(True)
+            self.assertEqual(stream_eager_ok[0], 0)
+            for actual, ref in ((o_kg, ro), (dq_kg, rdq), (dk_kg, rdk), (dv_kg, rdv)):
+                self.assertLess(_rel_err(actual, ref), 0.025)
+        finally:
+            fb._EAGER_LAUNCH_FWD[0] = orig_fwd
+            fb._EAGER_LAUNCH_BWD[0] = orig_bwd
+
+    def test_eager_cross_thread_and_empty_cache_safety(self):
+        if not (80 <= _sm_arch() < 90):
+            self.skipTest("SM80/SM89 required for native eager FA2 D=128")
+        import threading
+
+        q, k, v = _make_qkv(1, 16, 8, 512, 512, 128, torch.bfloat16, False, False, False, True)
+        do = torch.randn(1, 16, 512, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        jt.sync_all(True)
+        ro, rdq, rdk, rdv = _fp64_sdpa_fwd_bwd(q, k, v, do, True)
+
+        # Warm on main thread
+        o0 = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        torch.autograd.grad(o0, (q, k, v), do)
+        jt.sync_all(True)
+
+        # Run on a worker thread (verifies backend_compute_stream_acquire/release handoff)
+        box = {}
+        def _worker():
+            try:
+                ow = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+                dqw, dkw, dvw = torch.autograd.grad(ow, (q, k, v), do)
+                jt.sync_all(True)
+                box["res"] = (ow, dqw, dkw, dvw)
+            except BaseException as exc:
+                box["err"] = exc
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        th.join()
+        if "err" in box:
+            raise box["err"]
+        for actual, ref in zip(box["res"], (ro, rdq, rdk, rdv)):
+            self.assertLess(_rel_err(actual, ref), 0.025)
+        del box, o0
+
+        # Repeated eager steps + torch.cuda.empty_cache() leaves 0 B leaked
+        gc.collect()
+        jt.gc()
+        torch.cuda.empty_cache()
+        jt.sync_all(True)
+        base_alloc = torch.cuda.memory_allocated()
+        for _ in range(25):
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            dq, dk, dv = torch.autograd.grad(o, (q, k, v), do)
+            jt.sync_all(True)
+            del o, dq, dk, dv
+        gc.collect()
+        jt.gc()
+        torch.cuda.empty_cache()
+        jt.sync_all(True)
+        self.assertEqual(torch.cuda.memory_allocated() - base_alloc, 0)
 
 if __name__ == "__main__":
     unittest.main()
