@@ -330,8 +330,15 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
         if (!PyMethod_Check(cb)) return false;
         PyObject* self_obj = PyMethod_GET_SELF(cb);
         if (!self_obj) return false;
+        PyTypeObject* tp = Py_TYPE(self_obj);
+        static constexpr int kMaxCachedTypes = 16;
+        static PyTypeObject* cached_tps[kMaxCachedTypes] = {};
+        static int cached_count = 0;
+        for (int i = 0; i < cached_count; ++i) {
+            if (cached_tps[i] == tp) return true;
+        }
         PyObjHolder mod(PyObject_GetAttrString(
-            reinterpret_cast<PyObject*>(Py_TYPE(self_obj)), "__module__"));
+            reinterpret_cast<PyObject*>(tp), "__module__"));
         if (!mod.obj) {
             PyErr_Clear();
             return false;
@@ -342,7 +349,43 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
             PyErr_Clear();
             return false;
         }
-        return strncmp(mstr, "jittor.backends.", 16) == 0;
+        if (strncmp(mstr, "jittor.backends.", 16) == 0) {
+            if (cached_count < kMaxCachedTypes) {
+                cached_tps[cached_count++] = tp;
+            }
+            return true;
+        }
+        return false;
+    };
+    auto is_vjp_seed_direct_tapes = [](Op* op) -> bool {
+        auto* top = dynamic_cast<Tapes*>(op);
+        if (!top || !top->callback.python_callable) return false;
+        PyObject* cb = reinterpret_cast<PyObject*>(top->callback.python_callable);
+        if (!PyMethod_Check(cb)) return false;
+        PyObject* self_obj = PyMethod_GET_SELF(cb);
+        if (!self_obj) return false;
+        PyTypeObject* tp = Py_TYPE(self_obj);
+        static PyTypeObject* cached_vjp_tp = nullptr;
+        if (tp == cached_vjp_tp) return true;
+        if (!tp || !tp->tp_name || strcmp(tp->tp_name, "_VJPSeedDirect") != 0)
+            return false;
+        PyObjHolder mod(PyObject_GetAttrString(
+            reinterpret_cast<PyObject*>(tp), "__module__"));
+        if (!mod.obj) {
+            PyErr_Clear();
+            return false;
+        }
+        if (!PyUnicode_Check(mod.obj)) return false;
+        const char* mstr = PyUnicode_AsUTF8(mod.obj);
+        if (!mstr) {
+            PyErr_Clear();
+            return false;
+        }
+        if (strcmp(mstr, "jittor.compat.torch.autograd") == 0) {
+            cached_vjp_tp = tp;
+            return true;
+        }
+        return false;
     };
     while (!stack.empty()) {
         Var* v = stack.back();
@@ -364,6 +407,28 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
         // External / user torch.autograd.Function callbacks (3DGS, fused-ssim, Triton)
         // have modules outside jittor.backends.* and must keep the pre-backward forward sync.
         if (dynamic_cast<Tapes*>(op) != nullptr) {
+            if (is_vjp_seed_direct_tapes(op)) {
+                // _VJPSeedDirect wraps scalar ArrayOp(0.0) with OpFlags::_no_input_storage
+                // solely to seed torch.autograd.grad(); syncing it runs zero forward ops.
+                // Verify inputs are CUDA without grad hooks and stop at the barrier.
+                if (!op->flag(OpFlags::_no_input_storage)) return false;
+                for (Var* iv : op->inputs()) {
+                    if (!iv || iv->is_meta || iv->flag(VarFlags::_execution_failed)
+                            || iv->grad_hook)
+                        return false;
+                    if (iv->is_finished()) {
+                        if (iv->num > 1 && (!iv->allocator || !iv->allocator->is_cuda()))
+                            return false;
+                    } else if (iv->placement.explicit_backend
+                               && iv->placement.device.backend != BackendId::Cuda) {
+                        return false;
+                    }
+                }
+                if (seen_ops.insert(op).second
+                        && static_cast<int>(seen_ops.size()) > kMaxOps)
+                    return false;
+                continue;
+            }
             if (!is_builtin_backend_tapes(op)) return false;
         } else if (match_op(op, id_code, "code")) {
             if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
@@ -457,11 +522,61 @@ PyObject* grad_optional_prepare(VarHolder* loss,
             && value->liveness.forward.count() == 1 && !value->autograd_alias
             && !value->share_src && !value->share_next && value->input()
             && !value->input()->is_storage_view();
+        const bool val_private_alias = !value->autograd_alias
+            || (value->autograd_alias.use_count() == 1
+                && (!value->autograd_alias->version
+                    || value->autograd_alias->version.use_count() == 1));
+        if (!fresh && value->is_finished() && !value->is_meta && value->num > 0
+                && value->id > before_backward
+                && value->allocator != nullptr
+                && value->liveness.forward.count() == 1
+                && value->liveness.backward.count() == 1
+                && val_private_alias
+                && !value->borrowed_storage
+                && !value->share_src && !value->share_prev && !value->share_next
+                && (!value->storage || value->storage->ref_count() == 1)
+                && !value->holder
+                && value->capture_owners == 0
+                && !value->flag(VarFlags::_kept)
+                && !value->flag(VarFlags::_execution_failed)
+                && !value->has_dynamic_shape()
+                && !value->has_unresolved_storage_layout()
+                && value->_outputs.empty()) {
+            // Already-finished eager CUDA/Triton backward output owned solely by
+            // grads[i]: keep finished without wrapping in a pending CloneOp.
+            fresh = true;
+        }
+        Var* fresh_view_base = nullptr;
+        if (!fresh && !value->is_finished() && value->id > before_backward
+                && value->liveness.forward.count() == 1 && !value->autograd_alias
+                && !value->share_prev && !value->share_next && !value->holder
+                && value->_outputs.empty()
+                && value->input() && value->input()->is_storage_view()
+                && value->input()->_inputs.size() == 1) {
+            Var* base = value->input()->inputs().front();
+            if (base && (!value->share_src || value->share_src == base)
+                    && !base->is_finished() && base->id > before_backward
+                    && base->liveness.forward.count() == 0
+                    && base->liveness.backward.count() == 1
+                    && !base->autograd_alias
+                    && !base->share_src && !base->share_prev && !base->share_next
+                    && !base->holder
+                    && base->_outputs.size() == 1
+                    && base->input() && !base->input()->is_storage_view()) {
+                fresh = true;
+                fresh_view_base = base;
+            }
+        }
         if (prepared && !create_graph && !fresh) {
             auto placement = value->placement;
             TensorPlacementScope scope(placement.explicit_backend
                 ? placement : current_tensor_placement());
             value = detach(value);
+        }
+        if (prepared && !create_graph && fresh_view_base) {
+            fresh_view_base->set_stop_grad();
+            fresh_view_base->set_flag(VarFlags::_requires_grad_disabled, 0);
+            fresh_view_base->set_flag(VarFlags::_first_order_only, 0);
         }
         auto* holder = new VarHolder(move(value));
         // Torch detach stops the output holder, including its alias policy;
@@ -1114,23 +1229,11 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
     while (PyDict_Next(gradients, &position, &key, &value))
         if (!PyLong_CheckExact(key)) return false;
     struct Row {
-        PyObject *parameter, *gradient, *state, *slots, *key, *existing;
+        PyObject *parameter, *gradient, *state, *slots, *key;
         Py_ssize_t index;
-        int dt_id;
     };
     vector<Row> rows;
     std::unordered_set<PyObject*> seen;
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    const bool cuda_accum_env_ok = !keep_graph && !state_capture_active()
-        && !save_mem && !profiler_enable && !step_trace_active()
-        && accelerator_backend_id() == BackendId::Cuda
-        && async_exec_inflight.load(std::memory_order_acquire) == 0;
-    int accum_dev_id = -1;
-    vector<Var*> accum_written_vars;
-    struct GradSpan { uintptr_t lo, hi; };
-    vector<GradSpan> accum_written_spans;
-    vector<GradSpan> accum_src_spans;
-#endif
     for (Py_ssize_t j = 0; j < PyList_GET_SIZE(groups); ++j) {
         auto* group = PyList_GET_ITEM(groups, j);
         if (!optimizer_string_keys(group)) return false;
@@ -1165,137 +1268,12 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
                 PyErr_Clear();
                 return false;
             }
-            PyObject* slot_item = PyList_GET_ITEM(slots, i);
-            if (slot_item == Py_None && previous.obj == Py_None) {
-                rows.push_back({p, g, state, slots, identity.obj, nullptr, i, -1});
-                continue;
-            }
-#if defined(IS_CUDA) && !defined(IS_COREX)
-            if (cuda_accum_env_ok && slot_item != Py_None && slot_item == previous.obj
-                    && canonical_optimizer_holder(slot_item, types)
-                    && !has_blocking_torch_wrapper_state(slot_item, true)) {
-                auto* eh = GET_RAW_PTR(VarHolder, slot_item);
-                Var* ev = eh->var;
-                Var* gv = gradient->var;
-                if (!ev || !gv || eh->view || eh->views || eh->get_requires_grad()
-                        || !ev->is_finished() || !gv->is_finished()
-                        || !ev->mem_ptr || !gv->mem_ptr
-                        || !ev->allocator || !ev->allocator->is_cuda()
-                        || !gv->allocator || !gv->allocator->is_cuda()
-                        || !ev->is_contiguous() || !gv->is_contiguous()
-                        || ev->flag(VarFlags::_kept) || ev->flag(VarFlags::_execution_failed)
-                        || gv->flag(VarFlags::_kept) || gv->flag(VarFlags::_execution_failed)
-                        || ev->shape != gv->shape || ev->dtype() != gv->dtype()
-                        || ev->num <= 0 || ev->capture_owners
-                        || !ev->_outputs.empty()
-                        || (ev->input() && !ev->input()->saved_storage_versions.empty()))
-                    return false;
-                const NanoString dt = ev->dtype();
-                int dt_id = -1;
-                if (dt == ns_float32) dt_id = 0;
-                else if (dt == ns_float16) dt_id = 1;
-                else if (dt == ns_bfloat16) dt_id = 2;
-                else return false;
-                const int ed = ev->device_id < 0
-                    ? allocation_device(ev->allocator).index : ev->device_id;
-                const int gd = gv->device_id < 0
-                    ? allocation_device(gv->allocator).index : gv->device_id;
-                if (ed < 0 || ed >= 64 || ed != gd) return false;
-                if (accum_dev_id < 0) accum_dev_id = ed;
-                else if (accum_dev_id != ed) return false;
-                // Check share ring for overlapping aliases/readers.
-                if (ev->share_next) {
-                    const uintptr_t elo = reinterpret_cast<uintptr_t>(ev->mem_ptr);
-                    const uintptr_t ehi = elo + static_cast<size_t>(ev->size);
-                    std::lock_guard<std::mutex> guard(share_ring_mutex());
-                    for (Var* m = ev->share_next; m != ev; m = m->share_next) {
-                        bool ov = false;
-                        if (m->mem_ptr && m->allocator == ev->allocator
-                                && m->allocation == ev->allocation) {
-                            const uintptr_t mlo = reinterpret_cast<uintptr_t>(m->mem_ptr);
-                            const size_t mspan = static_cast<size_t>(m->storage_span_bytes());
-                            const uintptr_t mhi = mlo + mspan;
-                            ov = (mspan == 0) || !(mhi <= elo || ehi <= mlo);
-                        }
-                        if (!ov) continue;
-                        if (m->capture_owners || !m->_outputs.empty()
-                                || (m->input() && !m->input()->saved_storage_versions.empty()))
-                            return false;
-                        accum_written_vars.push_back(m);
-                    }
-                }
-                accum_written_vars.push_back(ev);
-                const uintptr_t elo = reinterpret_cast<uintptr_t>(ev->mem_ptr);
-                const uintptr_t glo = reinterpret_cast<uintptr_t>(gv->mem_ptr);
-                const size_t nbytes = static_cast<size_t>(ev->size);
-                accum_written_spans.push_back({elo, elo + nbytes});
-                accum_src_spans.push_back({glo, glo + nbytes});
-                rows.push_back({p, g, state, slots, identity.obj, slot_item, i, dt_id});
-                continue;
-            }
-#endif
-            return false;
-        }
-    }
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!accum_written_spans.empty()) {
-        if (accum_written_spans.size() > 1) {
-            std::sort(accum_written_spans.begin(), accum_written_spans.end(),
-                      [](const GradSpan& a, const GradSpan& b) { return a.lo < b.lo; });
-            for (size_t i = 1; i < accum_written_spans.size(); ++i) {
-                if (accum_written_spans[i - 1].hi > accum_written_spans[i].lo) return false;
-            }
-        }
-        for (const auto& s : accum_src_spans) {
-            auto it = std::lower_bound(
-                accum_written_spans.begin(), accum_written_spans.end(), s.lo,
-                [](const GradSpan& w, uintptr_t x) { return w.hi <= x; });
-            if (it != accum_written_spans.end() && it->lo < s.hi) return false;
-        }
-        {
-            FastEagerCudaScope scope(accum_dev_id, true);
-            if (!saved_storage_readers(accum_written_vars).empty())
+            if (PyList_GET_ITEM(slots, i) != Py_None || previous.obj != Py_None)
                 return false;
-            for (const auto& row : rows) {
-                if (!row.existing) continue;
-                Var* ev = GET_RAW_PTR(VarHolder, row.existing)->var;
-                Var* gv = GET_RAW_PTR(VarHolder, row.gradient)->var;
-                cuda_fast_inplace_tensor(
-                    FastInplaceOp::Add, ev->mem_ptr, gv->mem_ptr,
-                    1.0, 0, ev->num, row.dt_id);
-            }
-        }
-        for (const auto& row : rows) {
-            if (!row.existing) continue;
-            auto* eh = GET_RAW_PTR(VarHolder, row.existing);
-            eh->record_inplace_write();
-            Var* ev = eh->var;
-            if (ev && ev->share_next) {
-                auto ver = ev->peek_storage_version();
-                std::lock_guard<std::mutex> guard(share_ring_mutex());
-                for (Var* m = ev->share_next; m != ev; m = m->share_next) {
-                    if (!m) continue;
-                    auto peer = m->peek_storage_version();
-                    if (peer && peer != ver)
-                        peer->externally_visible.store(true, std::memory_order_relaxed);
-                }
-            }
-            PyObject** dp = _PyObject_GetDictPtr(row.existing);
-            PyObject* dd = dp ? *dp : nullptr;
-            if (dd && PyDict_CheckExact(dd)) {
-                static PyObject* k_widen = PyUnicode_InternFromString("_jt_widen_f64_src");
-                if (PyDict_GetItem(dd, k_widen) != nullptr) {
-                    PyDict_DelItem(dd, k_widen);
-                    PyErr_Clear();
-                }
-            }
-            if (PySet_Add(filled, row.key) < 0)
-                throw std::runtime_error("could not record accumulated gradient");
+            rows.push_back({p, g, state, slots, identity.obj, i});
         }
     }
-#endif
     for (const auto& row : rows) {
-        if (row.existing) continue;
         // stop_grad also resets alias/first-order policy on an already stopped
         // gradient. Keep that operation rather than assuming it is a no-op.
         GET_RAW_PTR(VarHolder, row.gradient)->stop_grad();
@@ -1307,7 +1285,6 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
     }
     return true;
 }
-
 
 namespace {
 // Per frontend type: its dtype table, and the entries already looked up by

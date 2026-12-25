@@ -214,17 +214,25 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
         and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
     )
     fast_add = _CUDA_FAST_INPLACE_ADD
+    grad_get = grad_by_id.get
+    filled_add = filled_param_ids.add
+    # Canonical unmodified Tensor._torch_grad / TensorObjectState.grad check:
+    # avoids redundant descriptor writes when fast_add accumulates in place
+    # into an existing grad already published in both grads_list[i] and state.
+    default_grad_slot = _FRESH_GRAD_PROTOCOL[2]
+    default_state_cls = _FRESH_GRAD_PROTOCOL[0]
+    default_tensor_prop = _FRESH_GRAD_PROTOCOL[3]
     for pg in param_groups:
         grads_list = pg.get("grads")
         if grads_list is None:
             grads_list = pg["grads"] = [None] * len(pg["params"])
         g_len = len(grads_list)
         for i, p in enumerate(pg["params"]):
-            if not isinstance(p, _NativeVar) or not p.requires_grad:
-                continue
             pid = id(p)
-            g = grad_by_id.get(pid)
+            g = grad_get(pid)
             if g is None:
+                continue
+            if not isinstance(p, _NativeVar) or not p.requires_grad:
                 continue
             if pid in filled_param_ids:
                 while g_len <= i:
@@ -232,26 +240,36 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                     g_len += 1
                 grads_list[i] = getattr(p, "_torch_grad", None)
                 continue
-            if not create_graph and not g.is_stop_grad():
-                g = g.stop_grad()
             existing = grads_list[i] if i < g_len else None
-            if not isinstance(existing, _NativeVar):
-                existing = p.__dict__.get("_torch_grad")
-            if isinstance(existing, _NativeVar) and existing.shape == g.shape:
-                if create_graph:
-                    stored = existing + g
-                else:
-                    # zero_grad(set_to_none=False) already zeroes existing in
-                    # place; accumulating here preserves any manual .grad edits
-                    # performed after zero_grad(set_to_none=False).
-                    if can_fast_add and fast_add(existing, g, 1.0):
-                        stored = existing
-                    else:
-                        g = existing + g
-                        existing.update(g)
-                        stored = existing
+            if can_fast_add and type(existing) is not type(None) and isinstance(existing, _NativeVar) and fast_add(existing, g, 1.0):
+                st = p.__dict__.get("_torch_object_state")
+                if (type(st) is default_state_cls
+                        and getattr(type(p), "_torch_grad", None) is default_tensor_prop
+                        and getattr(default_state_cls, "grad", None) is default_grad_slot
+                        and default_grad_slot.__get__(st) is existing):
+                    filled_add(pid)
+                    continue
+                stored = existing
             else:
-                stored = g
+                if not create_graph and not g.is_stop_grad():
+                    g = g.stop_grad()
+                if not isinstance(existing, _NativeVar):
+                    existing = p.__dict__.get("_torch_grad")
+                if isinstance(existing, _NativeVar) and existing.shape == g.shape:
+                    if create_graph:
+                        stored = existing + g
+                    else:
+                        # zero_grad(set_to_none=False) already zeroes existing in
+                        # place; accumulating here preserves any manual .grad edits
+                        # performed after zero_grad(set_to_none=False).
+                        if can_fast_add and fast_add(existing, g, 1.0):
+                            stored = existing
+                        else:
+                            g = existing + g
+                            existing.update(g)
+                            stored = existing
+                else:
+                    stored = g
             if i >= g_len:
                 while g_len <= i:
                     grads_list.append(None)
@@ -263,7 +281,7 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                     grads_list[i] = stored
                 if p.__dict__.get("_torch_grad") is not stored:
                     object.__setattr__(p, "_torch_grad", stored)
-            filled_param_ids.add(pid)
+            filled_add(pid)
     _finish_opt_gradient_publication(opt)
 
 

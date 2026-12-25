@@ -1612,6 +1612,36 @@ static bool has_exclusive_leaf_storage(
     const std::unordered_map<Var*, int>& root_counts
 ) {
     if (!v || v->is_meta || v->num == 0) return true;
+    if (v->is_finished()) {
+        // An already-finished eager CUDA/Triton backward output created during
+        // this backward pass has exclusive leaf storage when owned solely by
+        // its single grads[i] slot with no aliases, external storage pins, or
+        // shared autograd alias state.
+        const bool private_alias = !v->autograd_alias
+            || (v->autograd_alias.use_count() == 1
+                && (!v->autograd_alias->version
+                    || v->autograd_alias->version.use_count() == 1));
+        if (v->id <= before_backward
+                || !v->allocator
+                || v->holder != nullptr
+                || v->share_src != nullptr
+                || v->share_prev != nullptr
+                || v->share_next != nullptr
+                || (v->storage && v->storage->ref_count() != 1)
+                || !private_alias
+                || v->borrowed_storage
+                || v->capture_owners != 0
+                || v->flag(VarFlags::_kept)
+                || v->flag(VarFlags::_execution_failed)
+                || v->has_dynamic_shape()
+                || v->has_unresolved_storage_layout()
+                || v->liveness.forward.count() != 1
+                || v->liveness.backward.count() != 1
+                || !v->_outputs.empty())
+            return false;
+        auto it = root_counts.find(v);
+        return it != root_counts.end() && it->second == 1;
+    }
     Var* root = v;
     int depth = 0;
     while (root) {

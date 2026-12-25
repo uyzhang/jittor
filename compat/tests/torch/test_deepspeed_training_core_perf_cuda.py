@@ -558,3 +558,158 @@ def test_jt_code_forward_sync_guard_and_pep509_dict_invalidation():
         assert lin.weight.grad is not None
     finally:
         tos.__dict__.pop(123456, None)
+
+
+def test_vjp_seed_direct_no_spurious_sync_and_fresh_storage_view_grad():
+    from jittor.compat.torch import autograd as ag_mod
+    # _VJPSeedDirect used by torch.autograd.grad must NOT force a spurious loss->sync
+    q = torch.randn(1, 4, 32, 16, device="cuda", dtype=torch.bfloat16).transpose(1, 2).detach().requires_grad_(True)
+    k = torch.randn(1, 4, 32, 16, device="cuda", dtype=torch.bfloat16).transpose(1, 2).detach().requires_grad_(True)
+    v = torch.randn(1, 4, 32, 16, device="cuda", dtype=torch.bfloat16).transpose(1, 2).detach().requires_grad_(True)
+    do = torch.randn(1, 32, 4, 16, device="cuda", dtype=torch.bfloat16)
+    jt.sync_all(True)
+
+    y = (q + k + v) * 1.5
+    loss = ag_mod._build_vjp_loss([y], [do], create_graph=False, allow_non_scalar_none=False)
+    assert not loss.is_finished
+    gs, prep = jt.core._grad_optional_prepare(loss, [q, k, v], False, False)
+    assert prep is True
+    assert not loss.is_finished
+    for g in gs:
+        assert not g.requires_grad
+        torch.testing.assert_close(g.float(), (do * 1.5).float(), rtol=1e-2, atol=1e-2)
+
+    # Fresh storage-view gradient from custom jt.Function stays detached, avoids clone,
+    # and supports subsequent requires_grad_(True) without leaking backward edges.
+    class _PermutedGradFn(jt.Function):
+        def execute(self, x):
+            return x * 3.0
+
+        def grad(self, go):
+            raw = (go * 3.0).transpose(1, 2).contiguous()
+            return raw._storage_permute((0, 2, 1, 3))
+
+    x = torch.randn(1, 8, 4, 16, device="cuda", dtype=torch.float32, requires_grad=True)
+    jt.sync_all(True)
+    out = _PermutedGradFn.apply(x)
+    g_out = torch.randn_like(out)
+    (gx,) = torch.autograd.grad(out, (x,), g_out)
+    assert not gx.requires_grad and gx.grad_fn is None
+    assert gx._producer_name() != "clone"
+    torch.testing.assert_close(gx, g_out * 3.0, rtol=1e-5, atol=1e-5)
+
+    # Enabling requires_grad_ directly on the returned gradient must treat it as an independent leaf
+    assert gx.is_leaf
+    gx.requires_grad_(True)
+    assert gx.is_leaf
+    (gx * 2.0).sum().backward()
+    torch.testing.assert_close(gx.grad, torch.full_like(gx, 2.0))
+
+    # retain_graph=True with _VJPSeedDirect must still support repeated grad() calls
+    xr = torch.randn(4, 4, device="cuda", dtype=torch.float32, requires_grad=True)
+    yr = (xr * 2.0).sin()
+    dyr = torch.ones_like(yr)
+    (gr1,) = torch.autograd.grad(yr, (xr,), (dyr,), retain_graph=True)
+    (gr2,) = torch.autograd.grad(yr, (xr,), (dyr,), retain_graph=False)
+    torch.testing.assert_close(gr1, gr2)
+
+    # Already-finished eager backward output stays finished (no pending CopyOp/CloneOp)
+    class _EagerFinishedGradFn(jt.Function):
+        def execute(self, x):
+            return x * 2.0
+
+        def grad(self, go):
+            with torch.no_grad():
+                ans = torch.zeros(tuple(go.shape), device="cuda", dtype=go.dtype)
+                ans[...] = 2.0
+            assert ans.is_finished
+            return ans
+
+    x2 = torch.randn(4, 8, device="cuda", dtype=torch.float32, requires_grad=True)
+    jt.sync_all(True)
+    out2 = _EagerFinishedGradFn.apply(x2)
+    (gx2,) = torch.autograd.grad(out2, (x2,), torch.ones_like(out2))
+    assert gx2.is_finished
+    assert not gx2.requires_grad and gx2.grad_fn is None and gx2.is_leaf
+    torch.testing.assert_close(gx2, torch.full_like(x2, 2.0))
+    gx2.requires_grad_(True)
+    assert gx2.is_leaf
+    (gx2 * 5.0).sum().backward()
+    torch.testing.assert_close(gx2.grad, torch.full_like(gx2, 5.0))
+
+    # Shared finished gradient returned for two distinct inputs must still be isolated
+    class _SharedFinishedGradFn(jt.Function):
+        def execute(self, a, b):
+            return a + b
+
+        def grad(self, go):
+            with torch.no_grad():
+                ans = torch.zeros(tuple(go.shape), device="cuda", dtype=go.dtype)
+                ans[...] = 4.0
+            return ans, ans
+
+    xa = torch.randn(4, 8, device="cuda", dtype=torch.float32, requires_grad=True)
+    xb = torch.randn(4, 8, device="cuda", dtype=torch.float32, requires_grad=True)
+    jt.sync_all(True)
+    ga, gb = torch.autograd.grad(_SharedFinishedGradFn.apply(xa, xb), (xa, xb), torch.ones_like(xa))
+    ga.add_(10.0)
+    torch.testing.assert_close(ga, torch.full_like(xa, 14.0))
+    torch.testing.assert_close(gb, torch.full_like(xb, 4.0))
+
+    # Already-finished eager backward output with _storage_permute stays finished too
+    class _EagerFinishedPermuteGradFn(jt.Function):
+        def execute(self, x):
+            return x * 2.0
+
+        def grad(self, go):
+            b, h, s, d = tuple(go.shape)
+            with torch.no_grad():
+                raw = torch.zeros((b, s, h, d), device="cuda", dtype=go.dtype)
+                raw[...] = 2.0
+                out_p = raw._storage_permute((0, 2, 1, 3))
+            assert out_p.is_finished
+            return out_p
+
+    x3 = torch.randn(1, 8, 4, 16, device="cuda", dtype=torch.float32, requires_grad=True)
+    jt.sync_all(True)
+    out3 = _EagerFinishedPermuteGradFn.apply(x3)
+    (gx3,) = torch.autograd.grad(out3, (x3,), torch.ones_like(out3))
+    assert gx3.is_finished
+    assert not gx3.requires_grad and gx3.grad_fn is None
+    torch.testing.assert_close(gx3, torch.full_like(x3, 2.0))
+
+    # Retained .data alias (storage->ref_count() >= 2) of a finished grad MUST still be isolated
+    saved_aliases = []
+
+    class _AliasedFinishedGradFn(jt.Function):
+        def execute(self, x):
+            return x * 2.0
+
+        def grad(self, go):
+            with torch.no_grad():
+                ans = torch.zeros(tuple(go.shape), device="cuda", dtype=go.dtype)
+                ans[...] = 7.0
+                saved_aliases.append(ans.data)
+            return ans
+
+    x4 = torch.randn(4, 8, device="cuda", dtype=torch.float32, requires_grad=True)
+    jt.sync_all(True)
+    (gx4,) = torch.autograd.grad(_AliasedFinishedGradFn.apply(x4), (x4,), torch.ones_like(x4))
+    gx4.add_(100.0)
+    torch.testing.assert_close(gx4, torch.full_like(x4, 107.0))
+    torch.testing.assert_close(saved_aliases[0], torch.full_like(x4, 7.0))
+
+    # Multi-output _VJPSeedDirect (BinaryOp Add of two _VJPSeedDirect terms) skips spurious sync too
+    xm1 = torch.randn(4, 8, device="cuda", dtype=torch.float32, requires_grad=True)
+    xm2 = torch.randn(4, 8, device="cuda", dtype=torch.float32, requires_grad=True)
+    jt.sync_all(True)
+    ym1, ym2 = xm1 * 2.0, xm2 * 3.0
+    loss_m = ag_mod._build_vjp_loss(
+        [ym1, ym2], [torch.ones_like(ym1), torch.ones_like(ym2)],
+        create_graph=False, allow_non_scalar_none=False,
+    )
+    assert not loss_m.is_finished
+    gsm, prepm = jt.core._grad_optional_prepare(loss_m, [xm1, xm2], False, False)
+    assert prepm is True and not loss_m.is_finished
+    torch.testing.assert_close(gsm[0], torch.full_like(xm1, 2.0))
+    torch.testing.assert_close(gsm[1], torch.full_like(xm2, 3.0))
