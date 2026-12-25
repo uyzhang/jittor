@@ -280,25 +280,46 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
     std::unordered_set<const Var*> builtin_code_vars;
     stack.push_back(root);
     seen_vars.insert(root);
-    auto op_allowed = [](Op* op, Var* out_v) -> bool {
-        const char* nm = op->name();
-        if (!nm) return false;
-        if (strcmp(nm, "binary") == 0 || strcmp(nm, "unary") == 0
-                || strcmp(nm, "reduce") == 0 || strcmp(nm, "broadcast_to") == 0
-                || strcmp(nm, "reindex") == 0 || strcmp(nm, "reindex_reduce") == 0
-                || strcmp(nm, "reshape") == 0 || strcmp(nm, "transpose") == 0
-                || strcmp(nm, "clone") == 0 || strcmp(nm, "matmul") == 0
-                || strcmp(nm, "cublas_matmul") == 0
-                || strcmp(nm, "cublas_batched_matmul") == 0
-                || strcmp(nm, "fast_loss") == 0 || strcmp(nm, "fast_gelu") == 0
-                || strcmp(nm, "fast_silu") == 0 || strcmp(nm, "fast_layer_norm") == 0
-                || strcmp(nm, "fast_rms_norm") == 0 || strcmp(nm, "fast_cat2") == 0
-                || strcmp(nm, "fast_cat_n") == 0 || strcmp(nm, "get_item") == 0
-                || strcmp(nm, "concat") == 0 || strcmp(nm, "tape") == 0
-                || strcmp(nm, "cudnn_conv") == 0
-                || strcmp(nm, "cudnn_conv3d") == 0)
+
+    auto match_op = [](Op* op, OpId& slot, const char* key) -> bool {
+        if (!slot && has_op(key)) slot = get_op_id(key);
+        return slot && op->is_op(slot);
+    };
+    static OpId id_binary{}, id_unary{}, id_reduce{}, id_broadcast_to{};
+    static OpId id_reindex{}, id_reindex_reduce{}, id_reshape{}, id_transpose{};
+    static OpId id_clone{}, id_matmul{}, id_cublas_matmul{}, id_cublas_bmm{};
+    static OpId id_fast_loss{}, id_fast_gelu{}, id_fast_silu{};
+    static OpId id_fast_ln{}, id_fast_rmsn{}, id_fast_cat2{}, id_fast_cat_n{};
+    static OpId id_getitem{}, id_get_item{}, id_concat{};
+    static OpId id_cudnn_conv{}, id_cudnn_conv3d{}, id_array{}, id_code{};
+
+    auto op_allowed = [&](Op* op, Var* out_v) -> bool {
+        if (match_op(op, id_binary, "binary")
+                || match_op(op, id_unary, "unary")
+                || match_op(op, id_reduce, "reduce")
+                || match_op(op, id_broadcast_to, "broadcast_to")
+                || match_op(op, id_reindex, "reindex")
+                || match_op(op, id_reindex_reduce, "reindex_reduce")
+                || match_op(op, id_reshape, "reshape")
+                || match_op(op, id_transpose, "transpose")
+                || match_op(op, id_clone, "clone")
+                || match_op(op, id_matmul, "matmul")
+                || match_op(op, id_cublas_matmul, "cublas_matmul")
+                || match_op(op, id_cublas_bmm, "cublas_batched_matmul")
+                || match_op(op, id_fast_loss, "fast_loss")
+                || match_op(op, id_fast_gelu, "fast_gelu")
+                || match_op(op, id_fast_silu, "fast_silu")
+                || match_op(op, id_fast_ln, "fast_layer_norm")
+                || match_op(op, id_fast_rmsn, "fast_rms_norm")
+                || match_op(op, id_fast_cat2, "fast_cat2")
+                || match_op(op, id_fast_cat_n, "fast_cat_n")
+                || match_op(op, id_getitem, "getitem")
+                || match_op(op, id_get_item, "get_item")
+                || match_op(op, id_concat, "concat")
+                || match_op(op, id_cudnn_conv, "cudnn_conv")
+                || match_op(op, id_cudnn_conv3d, "cudnn_conv3d"))
             return true;
-        if (strcmp(nm, "array") == 0 && out_v && out_v->num == 1)
+        if (match_op(op, id_array, "array") && out_v && out_v->num == 1)
             return true;
         return false;
     };
@@ -332,11 +353,9 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
         Op* op = v->input();
         if (!op || op_has_control_deps(op))
             return false;
-        const char* nm = op->name();
-        if (!nm) return false;
         // 1-element scalar ArrayOp constants (e.g. loss / accum_steps) are host-placed
         // and fused on GPU; they have no graph inputs.
-        if (strcmp(nm, "array") == 0 && v->num == 1) {
+        if (match_op(op, id_array, "array") && v->num == 1) {
             seen_ops.insert(op);
             continue;
         }
@@ -344,26 +363,23 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
         // emit pure Jittor graph ops and hold a Tapes marker Var with default placement.
         // External / user torch.autograd.Function callbacks (3DGS, fused-ssim, Triton)
         // have modules outside jittor.backends.* and must keep the pre-backward forward sync.
-        if (strcmp(nm, "tapes") == 0) {
+        if (dynamic_cast<Tapes*>(op) != nullptr) {
             if (!is_builtin_backend_tapes(op)) return false;
-        } else if (strcmp(nm, "code") == 0) {
+        } else if (match_op(op, id_code, "code")) {
             if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
                 return false;
             if (builtin_code_vars.count(v) == 0)
                 return false;
-        } else {
+        } else if (dynamic_cast<TapeOp*>(op) != nullptr) {
             if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
                 return false;
-            if (!op_allowed(op, v))
-                return false;
-            if (strcmp(nm, "tape") == 0 && op->_inputs.size() >= 2) {
+            if (op->_inputs.size() >= 2) {
                 Var* body_v = nullptr;
                 bool has_builtin_tapes = false;
                 for (Var* iv : op->inputs()) {
                     if (!body_v) {
                         body_v = iv;
-                    } else if (iv && iv->input() && strcmp(iv->input()->name(), "tapes") == 0
-                            && is_builtin_backend_tapes(iv->input())) {
+                    } else if (iv && iv->input() && is_builtin_backend_tapes(iv->input())) {
                         has_builtin_tapes = true;
                     }
                 }
@@ -371,6 +387,11 @@ static bool forward_graph_is_pure_native_cuda(Var* root) {
                     builtin_code_vars.insert(body_v);
                 }
             }
+        } else {
+            if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+                return false;
+            if (!op_allowed(op, v))
+                return false;
         }
         if (seen_ops.insert(op).second) {
             if (static_cast<int>(seen_ops.size()) > kMaxOps) return false;
