@@ -1,14 +1,14 @@
 /*
  * Launch a cubin's kernel through cuLaunchKernel without building the
- * ctypes parameter array in Python.  Every argument the kernel declares
- * occupies one 8-byte slot here; `argv` points at the slots.  This is the
- * same layout the Python path produces with `ctypes.c_void_p * n`, moved
- * into one C call: the per-launch cost of that array (a cast per argument)
- * showed up in the bridge's launch time.
+ * ctypes parameter array in Python, plus a C-level fused plan executor
+ * (`FastPlan`) that validates Autotuner/Heuristics guards, extracts Jittor
+ * Var device pointers via version-guarded C descriptors, packs scalar
+ * arguments, and invokes cuLaunchKernel in a single C call.
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include <ctype.h>
@@ -33,24 +33,96 @@ static PyObject *k_guard = NULL;
 static PyObject *k_fast_sync = NULL;
 static PyObject *k_torch_shim = NULL;
 
-static int init_env_keys(void) {
-    if (k_graph_node) {
+/* Interned attribute/dict keys for FastPlan checks. */
+static PyObject *s_GUARD_ENABLE = NULL;
+static PyObject *s_compile = NULL;
+static PyObject *s_Driver = NULL;
+static PyObject *s_guard_enabled = NULL;
+static PyObject *s_stats_on = NULL;
+static PyObject *s_current = NULL;
+static PyObject *s_force_eager_depth = NULL;
+static PyObject *s_stack = NULL;
+static PyObject *s_fn = NULL;
+static PyObject *s_params = NULL;
+static PyObject *s_signature = NULL;
+static PyObject *s_all_kwargs = NULL;
+static PyObject *s_pre_hook = NULL;
+static PyObject *s_ir_override = NULL;
+static PyObject *s_kwargs = NULL;
+static PyObject *s_cache = NULL;
+static PyObject *s_best_config = NULL;
+static PyObject *s_grid = NULL;
+static PyObject *s_warmup = NULL;
+static PyObject *s_use_cuda = NULL;
+static PyObject *s_dtype = NULL;
+static PyObject *s_device_id = NULL;
+static PyObject *s_placement_backend = NULL;
+static PyObject *s_is_finished = NULL;
+static PyObject *s_device_ptr_ready = NULL;
+static PyObject *s_numel = NULL;
+static PyObject *s_dunder_dict = NULL;
+
+static int init_keys(void) {
+    if (k_graph_node && s_dunder_dict) {
         return 0;
     }
-    k_graph_node = PyBytes_FromString("JITTOR_TRITON_GRAPH_NODE");
-    k_debug = PyBytes_FromString("JT_TRITON_DEBUG");
-    k_ptrtrace = PyBytes_FromString("JT_TRITON_PTRTRACE");
-    k_stats = PyBytes_FromString("JITTOR_TRITON_STATS");
-    k_legacy_stream = PyBytes_FromString("JITTOR_TRITON_LEGACY_STREAM");
-    k_sync_before = PyBytes_FromString("JITTOR_TRITON_SYNC_BEFORE_LAUNCH");
-    k_sync_after = PyBytes_FromString("JITTOR_TRITON_SYNC_AFTER_LAUNCH");
-    k_fastlaunch = PyBytes_FromString("JITTOR_TRITON_FASTLAUNCH");
-    k_guard = PyBytes_FromString("JITTOR_TRITON_GUARD_ENABLE");
-    k_fast_sync = PyBytes_FromString("JITTOR_TRITON_FAST_SYNC");
-    k_torch_shim = PyBytes_FromString("JITTOR_TORCH_SHIM");
-    return (k_graph_node && k_debug && k_ptrtrace && k_stats &&
-            k_legacy_stream && k_sync_before && k_sync_after &&
-            k_fastlaunch && k_guard && k_fast_sync && k_torch_shim) ? 0 : -1;
+    if (!k_graph_node) {
+        k_graph_node = PyBytes_FromString("JITTOR_TRITON_GRAPH_NODE");
+        k_debug = PyBytes_FromString("JT_TRITON_DEBUG");
+        k_ptrtrace = PyBytes_FromString("JT_TRITON_PTRTRACE");
+        k_stats = PyBytes_FromString("JITTOR_TRITON_STATS");
+        k_legacy_stream = PyBytes_FromString("JITTOR_TRITON_LEGACY_STREAM");
+        k_sync_before = PyBytes_FromString("JITTOR_TRITON_SYNC_BEFORE_LAUNCH");
+        k_sync_after = PyBytes_FromString("JITTOR_TRITON_SYNC_AFTER_LAUNCH");
+        k_fastlaunch = PyBytes_FromString("JITTOR_TRITON_FASTLAUNCH");
+        k_guard = PyBytes_FromString("JITTOR_TRITON_GUARD_ENABLE");
+        k_fast_sync = PyBytes_FromString("JITTOR_TRITON_FAST_SYNC");
+        k_torch_shim = PyBytes_FromString("JITTOR_TORCH_SHIM");
+        if (!k_graph_node || !k_debug || !k_ptrtrace || !k_stats ||
+            !k_legacy_stream || !k_sync_before || !k_sync_after ||
+            !k_fastlaunch || !k_guard || !k_fast_sync || !k_torch_shim) {
+            return -1;
+        }
+    }
+    if (!s_dunder_dict) {
+        s_GUARD_ENABLE = PyUnicode_InternFromString("GUARD_ENABLE");
+        s_compile = PyUnicode_InternFromString("_compile");
+        s_Driver = PyUnicode_InternFromString("_Driver");
+        s_guard_enabled = PyUnicode_InternFromString("_guard_enabled");
+        s_stats_on = PyUnicode_InternFromString("_stats_on");
+        s_current = PyUnicode_InternFromString("current");
+        s_force_eager_depth = PyUnicode_InternFromString("force_eager_depth");
+        s_stack = PyUnicode_InternFromString("stack");
+        s_fn = PyUnicode_InternFromString("fn");
+        s_params = PyUnicode_InternFromString("params");
+        s_signature = PyUnicode_InternFromString("signature");
+        s_all_kwargs = PyUnicode_InternFromString("all_kwargs");
+        s_pre_hook = PyUnicode_InternFromString("pre_hook");
+        s_ir_override = PyUnicode_InternFromString("ir_override");
+        s_kwargs = PyUnicode_InternFromString("kwargs");
+        s_cache = PyUnicode_InternFromString("cache");
+        s_best_config = PyUnicode_InternFromString("best_config");
+        s_grid = PyUnicode_InternFromString("grid");
+        s_warmup = PyUnicode_InternFromString("warmup");
+        s_use_cuda = PyUnicode_InternFromString("use_cuda");
+        s_dtype = PyUnicode_InternFromString("dtype");
+        s_device_id = PyUnicode_InternFromString("device_id");
+        s_placement_backend = PyUnicode_InternFromString("placement_backend");
+        s_is_finished = PyUnicode_InternFromString("is_finished");
+        s_device_ptr_ready = PyUnicode_InternFromString("device_ptr_ready");
+        s_numel = PyUnicode_InternFromString("numel");
+        s_dunder_dict = PyUnicode_InternFromString("__dict__");
+        if (!s_GUARD_ENABLE || !s_compile || !s_Driver || !s_guard_enabled ||
+            !s_stats_on || !s_current || !s_force_eager_depth || !s_stack ||
+            !s_fn || !s_params || !s_signature || !s_all_kwargs || !s_pre_hook ||
+            !s_ir_override || !s_kwargs || !s_cache || !s_best_config ||
+            !s_grid || !s_warmup || !s_use_cuda || !s_dtype || !s_device_id ||
+            !s_placement_backend || !s_is_finished || !s_device_ptr_ready ||
+            !s_numel || !s_dunder_dict) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 static inline int bytes_is_truthy(PyObject *obj) {
@@ -79,41 +151,44 @@ static inline int bytes_is_falsey(PyObject *obj) {
     return 0;
 }
 
+static inline int env_ok_c(PyObject *d, int guard_default) {
+    if (!d || !PyDict_CheckExact(d)) return 0;
+    PyObject *v;
+    v = PyDict_GetItem(d, k_debug);
+    if (v && PyBytes_Check(v) && PyBytes_GET_SIZE(v) > 0) return 0;
+    v = PyDict_GetItem(d, k_ptrtrace);
+    if (v && PyBytes_Check(v) && PyBytes_GET_SIZE(v) > 0) return 0;
+    if (bytes_is_truthy(PyDict_GetItem(d, k_graph_node))) return 0;
+    if (bytes_is_truthy(PyDict_GetItem(d, k_stats))) return 0;
+    if (bytes_is_truthy(PyDict_GetItem(d, k_legacy_stream))) return 0;
+    if (bytes_is_truthy(PyDict_GetItem(d, k_sync_before))) return 0;
+    if (bytes_is_truthy(PyDict_GetItem(d, k_sync_after))) return 0;
+    v = PyDict_GetItem(d, k_fastlaunch);
+    if (v && PyBytes_Check(v) && PyBytes_GET_SIZE(v) == 1 && PyBytes_AS_STRING(v)[0] == '0') return 0;
+
+    v = PyDict_GetItem(d, k_guard);
+    if (!bytes_is_falsey(v)) {
+        if (guard_default || bytes_is_truthy(v)) return 0;
+    }
+    v = PyDict_GetItem(d, k_fast_sync);
+    if (bytes_is_falsey(v)) return 0;
+    if (!bytes_is_truthy(v) && !bytes_is_truthy(PyDict_GetItem(d, k_torch_shim))) return 0;
+    return 1;
+}
+
 static PyObject *fast_env_ok(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
     if (nargs != 2) {
         PyErr_SetString(PyExc_TypeError, "env_ok(env_dict, guard_default) takes 2 arguments");
         return NULL;
     }
-    PyObject *d = args[0];
-    if (!PyDict_CheckExact(d)) {
-        Py_RETURN_FALSE;
-    }
     int guard_default = PyObject_IsTrue(args[1]);
     if (guard_default < 0) return NULL;
-    if (init_env_keys() != 0) return NULL;
-
-    PyObject *v;
-    v = PyDict_GetItem(d, k_debug);
-    if (v && PyBytes_Check(v) && PyBytes_GET_SIZE(v) > 0) Py_RETURN_FALSE;
-    v = PyDict_GetItem(d, k_ptrtrace);
-    if (v && PyBytes_Check(v) && PyBytes_GET_SIZE(v) > 0) Py_RETURN_FALSE;
-    if (bytes_is_truthy(PyDict_GetItem(d, k_graph_node))) Py_RETURN_FALSE;
-    if (bytes_is_truthy(PyDict_GetItem(d, k_stats))) Py_RETURN_FALSE;
-    if (bytes_is_truthy(PyDict_GetItem(d, k_legacy_stream))) Py_RETURN_FALSE;
-    if (bytes_is_truthy(PyDict_GetItem(d, k_sync_before))) Py_RETURN_FALSE;
-    if (bytes_is_truthy(PyDict_GetItem(d, k_sync_after))) Py_RETURN_FALSE;
-    v = PyDict_GetItem(d, k_fastlaunch);
-    if (v && PyBytes_Check(v) && PyBytes_GET_SIZE(v) == 1 && PyBytes_AS_STRING(v)[0] == '0') Py_RETURN_FALSE;
-
-    v = PyDict_GetItem(d, k_guard);
-    if (!bytes_is_falsey(v)) {
-        if (guard_default || bytes_is_truthy(v)) Py_RETURN_FALSE;
+    if (init_keys() != 0) return NULL;
+    if (env_ok_c(args[0], guard_default)) {
+        Py_RETURN_TRUE;
     }
-    v = PyDict_GetItem(d, k_fast_sync);
-    if (bytes_is_falsey(v)) Py_RETURN_FALSE;
-    if (!bytes_is_truthy(v) && !bytes_is_truthy(PyDict_GetItem(d, k_torch_shim))) Py_RETURN_FALSE;
-
-    Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
 }
 
 static int load_cuda(void) {
@@ -148,6 +223,7 @@ static inline int parse_u32(PyObject *obj, unsigned *out) {
 }
 
 static PyObject *fast_launch(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
     if (nargs != 10) {
         PyErr_Format(PyExc_TypeError,
                      "launch() takes exactly 10 arguments (%zd given)", nargs);
@@ -207,23 +283,1540 @@ static PyObject *fast_launch(PyObject *self, PyObject *const *args, Py_ssize_t n
         argv[i] = &slots[i];
     }
     Py_XDECREF(seq);
-    int rc = g_launch((void *)fn, gx, gy, gz, bx, by, bz, shared,
-                      (void *)stream, argv, NULL);
+    int rc = g_launch((void *)(uintptr_t)fn, gx, gy, gz, bx, by, bz, shared,
+                      (void *)(uintptr_t)stream, argv, NULL);
     return PyLong_FromLong(rc);
 }
 
+/* =========================================================================
+ * C-level Fused Plan Executor (Autotuner & Heuristics -> cuLaunchKernel)
+ * ========================================================================= */
+
+#define FP_MODE_AT 0
+#define FP_MODE_HEUR 1
+
+#define FP_VAL_NONE 0
+#define FP_VAL_BOOL 1
+#define FP_VAL_FLOAT 2
+#define FP_VAL_EQ 3
+
+#define FP_SCALAR_INT 0
+#define FP_SCALAR_FLOAT 1
+#define FP_SCALAR_BOOL 2
+
+#define FP_PACK_I32 0
+#define FP_PACK_I64 1
+#define FP_PACK_FP32 2
+#define FP_PACK_FP64 3
+
+#define FP_MAX_SLOTS 256
+
+typedef struct {
+    int kind;
+    PyObject *expected;
+    PyTypeObject *exp_type;
+    uint64_t f64_bits;
+    int is_nan;
+} ValueCheck;
+
+typedef struct {
+    int is_kw;
+    Py_ssize_t pos_idx;
+    PyObject *kw_key;
+    ValueCheck vc;
+} ConstCheckSpec;
+
+typedef struct {
+    PyObject *key;
+    ValueCheck vc;
+} NamedValueCheck;
+
+typedef struct {
+    int is_kw;
+    Py_ssize_t pos_idx;
+    PyObject *kw_key;
+    PyTypeObject *vtype;
+    unsigned int vtype_ver;
+    PyObject *exp_dt;
+    int exp_align;        /* -1 = any, 0 = unaligned, 1 = aligned 16 */
+    int slot_idx;
+    getter get_dtype; void *clo_dtype;
+    getter get_dev_id; void *clo_dev_id;
+    getter get_pb; void *clo_pb;
+    getter get_fin; void *clo_fin;
+    getter get_ptr; void *clo_ptr;
+    PyCFunction fn_numel;
+    int numel_noargs;
+} VarSpec;
+
+typedef struct {
+    int is_kw;            /* 0=pos, 1=kw, 2=bound constant from all_kw */
+    Py_ssize_t pos_idx;
+    PyObject *kw_key;
+    PyObject *const_val;
+    int exp_type;         /* FP_SCALAR_* */
+    int pack_kind;        /* FP_PACK_* */
+    int exp_div16;        /* -1=none, 0=not div16, 1=div16 */
+    int has_bounds;
+    int is_u64;           /* 1 when u64 requires [u64_lo, 2^64) */
+    uint64_t u64_lo;
+    int64_t int_lo;
+    int64_t int_hi_incl;
+    int has_excl;
+    int64_t excl_lo;
+    int64_t excl_hi_incl;
+    int slot_idx;
+} ScalarSpec;
+
+typedef struct {
+    int is_kw;
+    Py_ssize_t pos_idx;
+    PyObject *kw_key;
+    int kind;             /* 0 = scalar type check, 1 = extra dtype check */
+    PyTypeObject *vtype;
+    unsigned int vtype_ver;
+    PyObject *exp_dt;
+    getter get_dtype; void *clo_dtype;
+} ExtraATCheck;
+
+typedef struct {
+    int is_const;
+    int is_kw;
+    Py_ssize_t pos_idx;
+    PyObject *kw_key;
+    PyObject *const_obj;
+} ATKeyElem;
+
+typedef struct {
+    PyObject *name;
+    int is_var;
+    int idx;
+} DynMetaSpec;
+
+typedef struct {
+    PyObject_HEAD
+    int mode;
+    Py_ssize_t n_pos;
+    Py_ssize_t n_kw;
+    int has_warmup_kw;
+    int is_callable_grid;
+
+    /* Owned runtime hooks & references */
+    PyObject *bmod_dict;
+    PyObject *env_data;
+    PyObject *bscope;
+    PyObject *cs;
+    PyObject *gcap;
+    PyObject *scap;
+    PyObject *jt_cur_dev;
+    PyObject *sync_fn;
+    PyObject *preserve_fn;
+    PyObject *jt_flags;
+    PyObject *def_compile;
+    PyObject *def_drv;
+    PyObject *def_guard;
+    PyObject *def_stats;
+    PyObject *jitfn;
+    PyTypeObject *owner_cls;
+    unsigned int owner_cls_ver;
+    PyTypeObject *jitfn_cls;
+    unsigned int jitfn_cls_ver;
+    PyObject *compile_cache;
+    PyObject *compile_key;
+    PyObject *info;
+    PyObject *driver_insts;
+    PyObject *drv;
+    PyObject *params_ref;
+    PyObject *sig_ref;
+    PyObject *launch_dev_obj;
+    PyObject *err_cls;
+    PyObject *meta_template;
+
+    /* Launch constants */
+    int launch_dev;
+    void *func_ptr;
+    unsigned bx;
+    unsigned shared;
+    void *stream_ptr;
+    int total_slots;
+    int n_null_scratch;
+
+    /* Autotuner-specific fields */
+    PyObject *exp_cfg;
+    PyTypeObject *exp_cfg_cls;
+    unsigned int exp_cfg_cls_ver;
+    PyObject *orig_all_kw;
+    PyObject *exp_ckw;
+    PyObject *static_at_key;
+    NamedValueCheck cfg_attrs[4];
+    int n_cfg_attrs;
+    NamedValueCheck *cfg_kw_checks;
+    Py_ssize_t n_cfg_kw;
+    ExtraATCheck *extra_at;
+    Py_ssize_t n_extra_at;
+    ATKeyElem *at_key_elems;
+    Py_ssize_t n_at_key;
+
+    /* Specs */
+    ConstCheckSpec *consts;
+    Py_ssize_t n_consts;
+    VarSpec *vars;
+    Py_ssize_t n_vars;
+    ScalarSpec *scalars;
+    Py_ssize_t n_scalars;
+    PyObject **extra_kw_keys;
+    Py_ssize_t n_extra_kw;
+    DynMetaSpec *dyn_meta;
+    Py_ssize_t n_dyn_meta;
+} FastPlan;
+
+static void init_value_check(ValueCheck *vc, PyObject *expected) {
+    Py_INCREF(expected);
+    vc->expected = expected;
+    vc->exp_type = Py_TYPE(expected);
+    vc->f64_bits = 0;
+    vc->is_nan = 0;
+    if (expected == Py_None) {
+        vc->kind = FP_VAL_NONE;
+    } else if (PyBool_Check(expected)) {
+        vc->kind = FP_VAL_BOOL;
+    } else if (PyFloat_CheckExact(expected)) {
+        vc->kind = FP_VAL_FLOAT;
+        double d = PyFloat_AS_DOUBLE(expected);
+        memcpy(&vc->f64_bits, &d, sizeof(uint64_t));
+        vc->is_nan = isnan(d) ? 1 : 0;
+    } else {
+        vc->kind = FP_VAL_EQ;
+    }
+}
+
+static inline int check_value(const ValueCheck *vc, PyObject *v) {
+    if (!v) return 0;
+    switch (vc->kind) {
+        case FP_VAL_NONE:
+            return v == Py_None;
+        case FP_VAL_BOOL:
+            return v == vc->expected;
+        case FP_VAL_FLOAT: {
+            if (!PyFloat_CheckExact(v)) return 0;
+            if (vc->is_nan) return v == vc->expected;
+            double d = PyFloat_AS_DOUBLE(v);
+            uint64_t b;
+            memcpy(&b, &d, sizeof(uint64_t));
+            return b == vc->f64_bits;
+        }
+        default: {
+            if (v == vc->expected) return 1;
+            if (Py_TYPE(v) != vc->exp_type) return 0;
+            int eq = PyObject_RichCompareBool(v, vc->expected, Py_EQ);
+            if (eq < 0) {
+                PyErr_Clear();
+                return 0;
+            }
+            return eq;
+        }
+    }
+}
+
+static inline PyObject *getattr_optional(PyObject *obj, PyObject *name, int *err_out) {
+    PyObject *v = PyObject_GetAttr(obj, name);
+    if (!v) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return NULL;
+        }
+        *err_out = 1;
+        return NULL;
+    }
+    return v;
+}
+
+static inline PyObject *get_fast_attr(PyObject *obj, getter fn, void *clo, PyObject *name) {
+    if (fn) {
+        return fn(obj, clo);
+    }
+    return PyObject_GetAttr(obj, name);
+}
+
+static int has_data_descr(PyTypeObject *tp, PyObject *name) {
+    PyObject *d = _PyType_Lookup(tp, name);
+    return (d != NULL && Py_TYPE(d)->tp_descr_set != NULL);
+}
+
+static void resolve_getset(PyTypeObject *tp, PyObject *name, getter *out_fn, void **out_clo) {
+    *out_fn = NULL;
+    *out_clo = NULL;
+    PyObject *d = _PyType_Lookup(tp, name);
+    if (d && Py_IS_TYPE(d, &PyGetSetDescr_Type)) {
+        PyGetSetDescrObject *gs = (PyGetSetDescrObject *)d;
+        if (gs->d_getset && gs->d_getset->get) {
+            *out_fn = gs->d_getset->get;
+            *out_clo = gs->d_getset->closure;
+        }
+    }
+}
+
+static void resolve_numel(PyTypeObject *tp, PyCFunction *out_fn, int *out_noargs) {
+    *out_fn = NULL;
+    *out_noargs = 0;
+    PyObject *d = _PyType_Lookup(tp, s_numel);
+    if (d && Py_IS_TYPE(d, &PyMethodDescr_Type)) {
+        PyMethodDescrObject *md = (PyMethodDescrObject *)d;
+        if (md->d_method && md->d_method->ml_meth) {
+            int flags = md->d_method->ml_flags;
+            if ((flags & METH_NOARGS) && !(flags & METH_KEYWORDS)) {
+                *out_fn = md->d_method->ml_meth;
+                *out_noargs = 1;
+            }
+        }
+    }
+}
+
+static inline PyObject *fetch_arg(int is_kw, Py_ssize_t pos_idx, PyObject *kw_key,
+                                  PyObject *args, PyObject *kwargs) {
+    if (is_kw) {
+        return PyDict_GetItem(kwargs, kw_key);
+    }
+    return PyTuple_GET_ITEM(args, pos_idx);
+}
+
+static inline int is_scalar_at_type(PyObject *v) {
+    return (PyLong_CheckExact(v) || PyFloat_CheckExact(v) ||
+            PyBool_Check(v) || PyUnicode_CheckExact(v) || v == Py_None);
+}
+
+static inline int parse_grid_u32(PyObject *obj, unsigned *out) {
+    if (!PyLong_CheckExact(obj)) return -1;
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    if (overflow != 0 || v < 0 || v > 0xFFFFFFFFLL) return -1;
+    *out = (unsigned)v;
+    return 0;
+}
+
+static int parse_grid_obj(PyObject *g, unsigned *gx, unsigned *gy, unsigned *gz) {
+    if (PyTuple_CheckExact(g)) {
+        Py_ssize_t n = PyTuple_GET_SIZE(g);
+        if (n == 1) {
+            *gy = 1; *gz = 1;
+            return parse_grid_u32(PyTuple_GET_ITEM(g, 0), gx);
+        } else if (n == 2) {
+            *gz = 1;
+            if (parse_grid_u32(PyTuple_GET_ITEM(g, 0), gx) != 0) return -1;
+            return parse_grid_u32(PyTuple_GET_ITEM(g, 1), gy);
+        } else if (n == 3) {
+            if (parse_grid_u32(PyTuple_GET_ITEM(g, 0), gx) != 0) return -1;
+            if (parse_grid_u32(PyTuple_GET_ITEM(g, 1), gy) != 0) return -1;
+            return parse_grid_u32(PyTuple_GET_ITEM(g, 2), gz);
+        }
+        return -1;
+    }
+    if (PyLong_CheckExact(g)) {
+        *gy = 1; *gz = 1;
+        return parse_grid_u32(g, gx);
+    }
+    return -1;
+}
+
+static inline PyObject *call_noargs(PyObject *fn) {
+#if PY_VERSION_HEX >= 0x03090000
+    return PyObject_Vectorcall(fn, NULL, 0, NULL);
+#else
+    return PyObject_CallObject(fn, NULL);
+#endif
+}
+
+static inline PyObject *call_onearg(PyObject *fn, PyObject *arg) {
+#if PY_VERSION_HEX >= 0x03090000
+    PyObject *a[1] = {arg};
+    return PyObject_Vectorcall(fn, a, 1, NULL);
+#else
+    return PyObject_CallFunctionObjArgs(fn, arg, NULL);
+#endif
+}
+
+/* Execute one FastPlan. Returns 1 on launch/noop hit, 0 on guard miss, -1 on Python exception. */
+static int fast_plan_exec(FastPlan *p, PyObject *owner, PyObject *args, PyObject *kwargs) {
+    if (!p->bmod_dict || PyTuple_GET_SIZE(args) != p->n_pos || PyDict_GET_SIZE(kwargs) != p->n_kw) {
+        return 0;
+    }
+
+    /* 1. Const checks first for instant rejection on alternating variants. */
+    for (Py_ssize_t i = 0; i < p->n_consts; i++) {
+        const ConstCheckSpec *c = &p->consts[i];
+        PyObject *v = fetch_arg(c->is_kw, c->pos_idx, c->kw_key, args, kwargs);
+        if (!v || !check_value(&c->vc, v)) return 0;
+    }
+
+    /* 2. Warmup & grid checks. */
+    if (p->has_warmup_kw) {
+        PyObject *w = PyDict_GetItem(kwargs, s_warmup);
+        if (!w) return 0;
+        int wt = PyObject_IsTrue(w);
+        if (wt < 0) return -1;
+        if (wt != 0) return 0;
+    }
+    PyObject *grid_obj = PyDict_GetItem(kwargs, s_grid);
+    if (!grid_obj) return 0;
+    int grid_is_call = PyCallable_Check(grid_obj) ? 1 : 0;
+    if (grid_is_call != p->is_callable_grid) return 0;
+
+    /* 3. Remaining caller kwarg key presence (ensures exact key-set match). */
+    for (Py_ssize_t i = 0; i < p->n_extra_kw; i++) {
+        if (!PyDict_GetItem(kwargs, p->extra_kw_keys[i])) return 0;
+    }
+
+    /* 4. Environment, batch, capture, backend monkeypatch guards. */
+    PyObject *ge_obj = PyDict_GetItem(p->bmod_dict, s_GUARD_ENABLE);
+    int guard_default = ge_obj ? PyObject_IsTrue(ge_obj) : 0;
+    if (guard_default < 0) return -1;
+    if (!env_ok_c(p->env_data, guard_default)) return 0;
+
+    /* Thread-local __dict__ lookup avoids allocating AttributeError on unset keys. */
+    PyObject *bdict = PyObject_GetAttr(p->bscope, s_dunder_dict);
+    if (!bdict) return -1;
+    if (PyDict_CheckExact(bdict)) {
+        PyObject *cur = PyDict_GetItem(bdict, s_current);
+        if (cur && cur != Py_None) { Py_DECREF(bdict); return 0; }
+        PyObject *fed = PyDict_GetItem(bdict, s_force_eager_depth);
+        if (fed) {
+            long depth = PyLong_AsLong(fed);
+            if (depth == -1 && PyErr_Occurred()) {
+                PyErr_Clear();
+                Py_DECREF(bdict);
+                return 0;
+            }
+            if (depth > 0) { Py_DECREF(bdict); return 0; }
+        }
+        Py_DECREF(bdict);
+    } else {
+        Py_DECREF(bdict);
+        return 0;
+    }
+
+    PyObject *csdict = PyObject_GetAttr(p->cs, s_dunder_dict);
+    if (!csdict) return -1;
+    if (PyDict_CheckExact(csdict)) {
+        PyObject *stk = PyDict_GetItem(csdict, s_stack);
+        if (stk) {
+            int st = PyObject_IsTrue(stk);
+            Py_DECREF(csdict);
+            if (st < 0) return -1;
+            if (st) return 0;
+        } else {
+            Py_DECREF(csdict);
+        }
+    } else {
+        Py_DECREF(csdict);
+        return 0;
+    }
+
+    PyObject *tmp = call_noargs(p->gcap);
+    if (!tmp) return -1;
+    int cap_on = PyObject_IsTrue(tmp);
+    Py_DECREF(tmp);
+    if (cap_on < 0) return -1;
+    if (cap_on) return 0;
+
+    tmp = call_noargs(p->scap);
+    if (!tmp) return -1;
+    cap_on = PyObject_IsTrue(tmp);
+    Py_DECREF(tmp);
+    if (cap_on < 0) return -1;
+    if (cap_on) return 0;
+
+    if (PyDict_GetItem(p->bmod_dict, s_compile) != p->def_compile ||
+        PyDict_GetItem(p->bmod_dict, s_Driver) != p->def_drv ||
+        PyDict_GetItem(p->bmod_dict, s_guard_enabled) != p->def_guard ||
+        PyDict_GetItem(p->bmod_dict, s_stats_on) != p->def_stats) {
+        return 0;
+    }
+
+    /* 5. Owner -> JITFunction -> cache -> driver -> device guards. */
+    if (Py_TYPE(owner) != p->owner_cls ||
+        (p->owner_cls_ver != 0 && p->owner_cls->tp_version_tag != p->owner_cls_ver)) {
+        return 0;
+    }
+    PyObject *owner_dict = PyObject_GenericGetDict(owner, NULL);
+    if (!owner_dict || !PyDict_CheckExact(owner_dict)) {
+        PyErr_Clear();
+        Py_XDECREF(owner_dict);
+        return 0;
+    }
+    if (PyDict_GetItem(owner_dict, s_fn) != p->jitfn) {
+        Py_DECREF(owner_dict);
+        return 0;
+    }
+
+    if (Py_TYPE(p->jitfn) != p->jitfn_cls ||
+        (p->jitfn_cls_ver != 0 && p->jitfn_cls->tp_version_tag != p->jitfn_cls_ver)) {
+        Py_DECREF(owner_dict);
+        return 0;
+    }
+    PyObject *jdict = PyObject_GenericGetDict(p->jitfn, NULL);
+    if (!jdict || !PyDict_CheckExact(jdict)) {
+        PyErr_Clear();
+        Py_XDECREF(jdict);
+        Py_DECREF(owner_dict);
+        return 0;
+    }
+    int jit_ok = (PyDict_GetItem(jdict, s_params) == p->params_ref &&
+                  PyDict_GetItem(jdict, s_signature) == p->sig_ref);
+    Py_DECREF(jdict);
+    if (!jit_ok) { Py_DECREF(owner_dict); return 0; }
+
+    if (PyDict_GetItem(p->compile_cache, p->compile_key) != p->info ||
+        PyDict_GetItem(p->driver_insts, p->launch_dev_obj) != p->drv) {
+        Py_DECREF(owner_dict);
+        return 0;
+    }
+    tmp = call_noargs(p->jt_cur_dev);
+    if (!tmp) { Py_DECREF(owner_dict); return -1; }
+    long cur_dev = PyLong_AsLong(tmp);
+    Py_DECREF(tmp);
+    if (cur_dev == -1 && PyErr_Occurred()) { Py_DECREF(owner_dict); return -1; }
+    if (cur_dev != p->launch_dev) { Py_DECREF(owner_dict); return 0; }
+
+    /* 6. Autotuner Config mutation checks. */
+    if (p->mode == FP_MODE_AT) {
+        PyObject *cfg = p->exp_cfg;
+        if (Py_TYPE(cfg) != p->exp_cfg_cls ||
+            (p->exp_cfg_cls_ver != 0 && p->exp_cfg_cls->tp_version_tag != p->exp_cfg_cls_ver) ||
+            _PyType_Lookup(p->exp_cfg_cls, s_all_kwargs) != p->orig_all_kw) {
+            Py_DECREF(owner_dict);
+            return 0;
+        }
+        PyObject *cdict = PyObject_GenericGetDict(cfg, NULL);
+        if (!cdict || !PyDict_CheckExact(cdict)) {
+            PyErr_Clear();
+            Py_XDECREF(cdict);
+            Py_DECREF(owner_dict);
+            return 0;
+        }
+        if (PyDict_GetItem(cdict, s_all_kwargs) != NULL) {
+            Py_DECREF(cdict); Py_DECREF(owner_dict); return 0;
+        }
+        PyObject *ph = PyDict_GetItem(cdict, s_pre_hook);
+        if (ph != Py_None) {
+            if (ph != NULL) { Py_DECREF(cdict); Py_DECREF(owner_dict); return 0; }
+            int err = 0;
+            PyObject *pha = getattr_optional(cfg, s_pre_hook, &err);
+            if (err) { Py_DECREF(cdict); Py_DECREF(owner_dict); return -1; }
+            int ok = (pha == NULL || pha == Py_None);
+            Py_XDECREF(pha);
+            if (!ok) { Py_DECREF(cdict); Py_DECREF(owner_dict); return 0; }
+        }
+        PyObject *iro = PyDict_GetItem(cdict, s_ir_override);
+        if (iro != Py_None) {
+            if (iro != NULL) { Py_DECREF(cdict); Py_DECREF(owner_dict); return 0; }
+            int err = 0;
+            PyObject *iroa = getattr_optional(cfg, s_ir_override, &err);
+            if (err) { Py_DECREF(cdict); Py_DECREF(owner_dict); return -1; }
+            int ok = (iroa == NULL || iroa == Py_None);
+            Py_XDECREF(iroa);
+            if (!ok) { Py_DECREF(cdict); Py_DECREF(owner_dict); return 0; }
+        }
+        for (int i = 0; i < p->n_cfg_attrs; i++) {
+            PyObject *av = PyDict_GetItem(cdict, p->cfg_attrs[i].key);
+            if (av) {
+                if (!check_value(&p->cfg_attrs[i].vc, av)) {
+                    Py_DECREF(cdict); Py_DECREF(owner_dict); return 0;
+                }
+            } else {
+                int err = 0;
+                PyObject *ava = getattr_optional(cfg, p->cfg_attrs[i].key, &err);
+                if (err) { Py_DECREF(cdict); Py_DECREF(owner_dict); return -1; }
+                int ok = check_value(&p->cfg_attrs[i].vc, ava ? ava : Py_None);
+                Py_XDECREF(ava);
+                if (!ok) { Py_DECREF(cdict); Py_DECREF(owner_dict); return 0; }
+            }
+        }
+        PyObject *ckw = PyDict_GetItem(cdict, s_kwargs);
+        Py_DECREF(cdict);
+        if (ckw != p->exp_ckw || !PyDict_CheckExact(ckw) ||
+            PyDict_GET_SIZE(ckw) != p->n_cfg_kw) {
+            Py_DECREF(owner_dict);
+            return 0;
+        }
+        for (Py_ssize_t i = 0; i < p->n_cfg_kw; i++) {
+            PyObject *cv = PyDict_GetItem(ckw, p->cfg_kw_checks[i].key);
+            if (!cv || !check_value(&p->cfg_kw_checks[i].vc, cv)) {
+                Py_DECREF(owner_dict);
+                return 0;
+            }
+        }
+    }
+
+    /* 7. Var argument checks (type, dtype, device, numel, is_finished). */
+    PyObject *vars_arr[FP_MAX_SLOTS];
+    uint8_t var_fin[FP_MAX_SLOTS];
+    int all_finished = 1;
+    for (Py_ssize_t vi = 0; vi < p->n_vars; vi++) {
+        const VarSpec *vs = &p->vars[vi];
+        PyObject *v = fetch_arg(vs->is_kw, vs->pos_idx, vs->kw_key, args, kwargs);
+        if (!v || Py_TYPE(v) != vs->vtype ||
+            (vs->vtype_ver != 0 && vs->vtype->tp_version_tag != vs->vtype_ver)) {
+            Py_DECREF(owner_dict);
+            return 0;
+        }
+        PyObject *dt = get_fast_attr(v, vs->get_dtype, vs->clo_dtype, s_dtype);
+        if (!dt) { Py_DECREF(owner_dict); return -1; }
+        int dt_ok = (dt == vs->exp_dt);
+        Py_DECREF(dt);
+        if (!dt_ok) { Py_DECREF(owner_dict); return 0; }
+
+        PyObject *dev_obj = get_fast_attr(v, vs->get_dev_id, vs->clo_dev_id, s_device_id);
+        if (!dev_obj) { Py_DECREF(owner_dict); return -1; }
+        long vid = PyLong_AsLong(dev_obj);
+        Py_DECREF(dev_obj);
+        if (vid == -1 && PyErr_Occurred()) { Py_DECREF(owner_dict); return -1; }
+        if (vid != p->launch_dev) {
+            if (vid >= 0) { Py_DECREF(owner_dict); return 0; }
+            PyObject *pb_obj = get_fast_attr(v, vs->get_pb, vs->clo_pb, s_placement_backend);
+            if (!pb_obj) { Py_DECREF(owner_dict); return -1; }
+            long pb = PyLong_AsLong(pb_obj);
+            Py_DECREF(pb_obj);
+            if (pb == -1 && PyErr_Occurred()) { Py_DECREF(owner_dict); return -1; }
+            if (pb != 1) {
+                if (pb != -1) { Py_DECREF(owner_dict); return 0; }
+                PyObject *uc = PyObject_GetAttr(p->jt_flags, s_use_cuda);
+                if (!uc) { Py_DECREF(owner_dict); return -1; }
+                int uct = PyObject_IsTrue(uc);
+                Py_DECREF(uc);
+                if (uct < 0) { Py_DECREF(owner_dict); return -1; }
+                if (!uct) { Py_DECREF(owner_dict); return 0; }
+            }
+        }
+
+        PyObject *num_obj = vs->numel_noargs
+            ? vs->fn_numel(v, NULL)
+            : PyObject_CallMethodNoArgs(v, s_numel);
+        if (!num_obj) { Py_DECREF(owner_dict); return -1; }
+        long long nel = PyLong_AsLongLong(num_obj);
+        Py_DECREF(num_obj);
+        if (nel == -1 && PyErr_Occurred()) { Py_DECREF(owner_dict); return -1; }
+        if (nel <= 0) { Py_DECREF(owner_dict); return 0; }
+
+        PyObject *fin_obj = get_fast_attr(v, vs->get_fin, vs->clo_fin, s_is_finished);
+        if (!fin_obj) { Py_DECREF(owner_dict); return -1; }
+        int fin = (fin_obj == Py_True) ? 1 : (fin_obj == Py_False ? 0 : PyObject_IsTrue(fin_obj));
+        Py_DECREF(fin_obj);
+        if (fin < 0) { Py_DECREF(owner_dict); return -1; }
+        vars_arr[vi] = v;
+        var_fin[vi] = (uint8_t)fin;
+        if (!fin) all_finished = 0;
+    }
+
+    /* 8. Autotuner extra checks + cache lookup + best_config update. */
+    if (p->mode == FP_MODE_AT) {
+        for (Py_ssize_t ei = 0; ei < p->n_extra_at; ei++) {
+            const ExtraATCheck *ec = &p->extra_at[ei];
+            PyObject *v = fetch_arg(ec->is_kw, ec->pos_idx, ec->kw_key, args, kwargs);
+            if (!v) { Py_DECREF(owner_dict); return 0; }
+            if (ec->kind == 0) {
+                if (!is_scalar_at_type(v)) { Py_DECREF(owner_dict); return 0; }
+            } else {
+                if (Py_TYPE(v) != ec->vtype ||
+                    (ec->vtype_ver != 0 && ec->vtype->tp_version_tag != ec->vtype_ver)) {
+                    Py_DECREF(owner_dict);
+                    return 0;
+                }
+                PyObject *dt = get_fast_attr(v, ec->get_dtype, ec->clo_dtype, s_dtype);
+                if (!dt) { Py_DECREF(owner_dict); return -1; }
+                int ok = (dt == ec->exp_dt);
+                Py_DECREF(dt);
+                if (!ok) { Py_DECREF(owner_dict); return 0; }
+            }
+        }
+        PyObject *at_cache = PyDict_GetItem(owner_dict, s_cache);
+        if (!at_cache || !PyDict_CheckExact(at_cache)) {
+            Py_DECREF(owner_dict);
+            return 0;
+        }
+        PyObject *hit = NULL;
+        if (p->static_at_key) {
+            hit = PyDict_GetItem(at_cache, p->static_at_key);
+        } else {
+            PyObject *kt = PyTuple_New(p->n_at_key);
+            if (!kt) { Py_DECREF(owner_dict); return -1; }
+            for (Py_ssize_t ki = 0; ki < p->n_at_key; ki++) {
+                const ATKeyElem *ke = &p->at_key_elems[ki];
+                PyObject *elem = ke->is_const
+                    ? ke->const_obj
+                    : fetch_arg(ke->is_kw, ke->pos_idx, ke->kw_key, args, kwargs);
+                if (!elem) {
+                    Py_DECREF(kt);
+                    Py_DECREF(owner_dict);
+                    return 0;
+                }
+                Py_INCREF(elem);
+                PyTuple_SET_ITEM(kt, ki, elem);
+            }
+            hit = PyDict_GetItem(at_cache, kt);
+            Py_DECREF(kt);
+        }
+        if (hit != p->exp_cfg) {
+            Py_DECREF(owner_dict);
+            return 0;
+        }
+        if (PyDict_GetItem(owner_dict, s_best_config) != p->exp_cfg) {
+            if (PyDict_SetItem(owner_dict, s_best_config, p->exp_cfg) < 0) {
+                Py_DECREF(owner_dict);
+                return -1;
+            }
+        }
+    }
+    Py_DECREF(owner_dict);
+
+    /* 9. Scalar argument validation & bit-packing into slots[]. */
+    uint64_t slots[FP_MAX_SLOTS];
+    PyObject *scalars_arr[FP_MAX_SLOTS];
+    for (Py_ssize_t si = 0; si < p->n_scalars; si++) {
+        const ScalarSpec *ss = &p->scalars[si];
+        PyObject *s = (ss->is_kw == 2)
+            ? ss->const_val
+            : fetch_arg(ss->is_kw, ss->pos_idx, ss->kw_key, args, kwargs);
+        if (!s) return 0;
+        scalars_arr[si] = s;
+        if (ss->exp_type == FP_SCALAR_INT) {
+            if (!PyLong_CheckExact(s)) return 0;
+            if (ss->is_u64) {
+                unsigned long long uv = PyLong_AsUnsignedLongLong(s);
+                if (uv == (unsigned long long)-1 && PyErr_Occurred()) {
+                    PyErr_Clear();
+                    return 0;
+                }
+                if ((uint64_t)uv < ss->u64_lo) return 0;
+                if (ss->exp_div16 >= 0 && (((uv & 15ULL) == 0) != ss->exp_div16)) return 0;
+                slots[ss->slot_idx] = (uint64_t)uv;
+            } else {
+                int overflow = 0;
+                long long iv = PyLong_AsLongLongAndOverflow(s, &overflow);
+                if (overflow != 0) return 0;
+                if (ss->has_bounds && (iv < ss->int_lo || iv > ss->int_hi_incl)) return 0;
+                if (ss->has_excl && (iv >= ss->excl_lo && iv <= ss->excl_hi_incl)) return 0;
+                if (ss->exp_div16 >= 0 && (((iv & 15LL) == 0) != ss->exp_div16)) return 0;
+                if (ss->pack_kind == FP_PACK_I32) {
+                    slots[ss->slot_idx] = (uint64_t)(uint32_t)iv;
+                } else if (ss->pack_kind == FP_PACK_I64) {
+                    slots[ss->slot_idx] = (uint64_t)iv;
+                } else if (ss->pack_kind == FP_PACK_FP32) {
+                    float fv = (float)iv;
+                    uint32_t u32;
+                    memcpy(&u32, &fv, sizeof(u32));
+                    slots[ss->slot_idx] = (uint64_t)u32;
+                } else {
+                    double dv = (double)iv;
+                    uint64_t u64;
+                    memcpy(&u64, &dv, sizeof(u64));
+                    slots[ss->slot_idx] = u64;
+                }
+            }
+        } else if (ss->exp_type == FP_SCALAR_FLOAT) {
+            if (!PyFloat_CheckExact(s)) return 0;
+            double dv = PyFloat_AS_DOUBLE(s);
+            if (ss->pack_kind == FP_PACK_FP32) {
+                float fv = (float)dv;
+                uint32_t u32;
+                memcpy(&u32, &fv, sizeof(u32));
+                slots[ss->slot_idx] = (uint64_t)u32;
+            } else {
+                uint64_t u64;
+                memcpy(&u64, &dv, sizeof(u64));
+                slots[ss->slot_idx] = u64;
+            }
+        } else {
+            if (!PyBool_Check(s)) return 0;
+            int bv = (s == Py_True) ? 1 : 0;
+            if (ss->pack_kind == FP_PACK_I32 || ss->pack_kind == FP_PACK_I64) {
+                slots[ss->slot_idx] = (uint64_t)bv;
+            } else if (ss->pack_kind == FP_PACK_FP32) {
+                float fv = bv ? 1.0f : 0.0f;
+                uint32_t u32;
+                memcpy(&u32, &fv, sizeof(u32));
+                slots[ss->slot_idx] = (uint64_t)u32;
+            } else {
+                double dv = bv ? 1.0 : 0.0;
+                uint64_t u64;
+                memcpy(&u64, &dv, sizeof(u64));
+                slots[ss->slot_idx] = u64;
+            }
+        }
+    }
+
+    /* 10. Evaluate grid. */
+    unsigned gx = 1, gy = 1, gz = 1;
+    if (p->is_callable_grid) {
+        PyObject *meta = PyDict_Copy(p->meta_template);
+        if (!meta) return -1;
+        for (Py_ssize_t di = 0; di < p->n_dyn_meta; di++) {
+            const DynMetaSpec *dm = &p->dyn_meta[di];
+            PyObject *val = dm->is_var ? vars_arr[dm->idx] : scalars_arr[dm->idx];
+            if (PyDict_SetItem(meta, dm->name, val) < 0) {
+                Py_DECREF(meta);
+                return -1;
+            }
+        }
+        PyObject *gres = call_onearg(grid_obj, meta);
+        Py_DECREF(meta);
+        if (!gres) return -1;
+        int ok = parse_grid_obj(gres, &gx, &gy, &gz);
+        Py_DECREF(gres);
+        if (ok != 0) return 0;
+    } else {
+        if (parse_grid_obj(grid_obj, &gx, &gy, &gz) != 0) return 0;
+    }
+    if (gx == 0 || gy == 0 || gz == 0) {
+        return 1;
+    }
+
+    /* 11. Sync unfinished Vars, preserve step readers, extract device pointers. */
+    if (p->n_vars > 0) {
+        if (!all_finished) {
+            PyObject *ulist = PyList_New(0);
+            if (!ulist) return -1;
+            for (Py_ssize_t vi = 0; vi < p->n_vars; vi++) {
+                if (!var_fin[vi]) {
+                    if (PyList_Append(ulist, vars_arr[vi]) < 0) {
+                        Py_DECREF(ulist);
+                        return -1;
+                    }
+                }
+            }
+#if PY_VERSION_HEX >= 0x03090000
+            PyObject *sargs[3] = {ulist, Py_False, Py_False};
+            PyObject *sres = PyObject_Vectorcall(p->sync_fn, sargs, 3, NULL);
+#else
+            PyObject *sres = PyObject_CallFunctionObjArgs(p->sync_fn, ulist, Py_False, Py_False, NULL);
+#endif
+            Py_DECREF(ulist);
+            if (!sres) return -1;
+            Py_DECREF(sres);
+        }
+        PyObject *vtup = PyTuple_New(p->n_vars);
+        if (!vtup) return -1;
+        for (Py_ssize_t vi = 0; vi < p->n_vars; vi++) {
+            Py_INCREF(vars_arr[vi]);
+            PyTuple_SET_ITEM(vtup, vi, vars_arr[vi]);
+        }
+        PyObject *pres = call_onearg(p->preserve_fn, vtup);
+        Py_DECREF(vtup);
+        if (!pres) return -1;
+        Py_DECREF(pres);
+
+        for (Py_ssize_t vi = 0; vi < p->n_vars; vi++) {
+            const VarSpec *vs = &p->vars[vi];
+            PyObject *pobj = get_fast_attr(vars_arr[vi], vs->get_ptr, vs->clo_ptr, s_device_ptr_ready);
+            if (!pobj) return -1;
+            unsigned long long ptr = PyLong_AsUnsignedLongLong(pobj);
+            Py_DECREF(pobj);
+            if (ptr == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+            if (ptr == 0) return 0;
+            if (vs->exp_align == 1 && (ptr & 15ULL) != 0) return 0;
+            if (vs->exp_align == 0 && (ptr & 15ULL) == 0) return 0;
+            slots[vs->slot_idx] = (uint64_t)ptr;
+        }
+    }
+
+    /* 12. Zero null scratch slots and call cuLaunchKernel directly! */
+    if (!g_launch && load_cuda() != 0) {
+        PyErr_SetString(PyExc_RuntimeError, "cuLaunchKernel is not available");
+        return -1;
+    }
+    int base_slots = p->total_slots - p->n_null_scratch;
+    for (int i = base_slots; i < p->total_slots; i++) {
+        slots[i] = 0;
+    }
+    void *argv[FP_MAX_SLOTS];
+    for (int i = 0; i < p->total_slots; i++) {
+        argv[i] = &slots[i];
+    }
+    int rc = g_launch(p->func_ptr, gx, gy, gz, p->bx, 1, 1, p->shared,
+                      p->stream_ptr, argv, NULL);
+    if (rc != 0) {
+        PyErr_Format(p->err_cls, "cuLaunchKernel -> cudaError %d", rc);
+        return -1;
+    }
+    return 1;
+}
+
+static int FastPlan_traverse(FastPlan *p, visitproc visit, void *arg) {
+    Py_VISIT(p->bmod_dict);
+    Py_VISIT(p->env_data);
+    Py_VISIT(p->bscope);
+    Py_VISIT(p->cs);
+    Py_VISIT(p->gcap);
+    Py_VISIT(p->scap);
+    Py_VISIT(p->jt_cur_dev);
+    Py_VISIT(p->sync_fn);
+    Py_VISIT(p->preserve_fn);
+    Py_VISIT(p->jt_flags);
+    Py_VISIT(p->def_compile);
+    Py_VISIT(p->def_drv);
+    Py_VISIT(p->def_guard);
+    Py_VISIT(p->def_stats);
+    Py_VISIT(p->jitfn);
+    Py_VISIT((PyObject *)p->owner_cls);
+    Py_VISIT((PyObject *)p->jitfn_cls);
+    Py_VISIT(p->compile_cache);
+    Py_VISIT(p->compile_key);
+    Py_VISIT(p->info);
+    Py_VISIT(p->driver_insts);
+    Py_VISIT(p->drv);
+    Py_VISIT(p->params_ref);
+    Py_VISIT(p->sig_ref);
+    Py_VISIT(p->launch_dev_obj);
+    Py_VISIT(p->err_cls);
+    Py_VISIT(p->meta_template);
+    Py_VISIT(p->exp_cfg);
+    Py_VISIT((PyObject *)p->exp_cfg_cls);
+    Py_VISIT(p->orig_all_kw);
+    Py_VISIT(p->exp_ckw);
+    Py_VISIT(p->static_at_key);
+
+    for (int i = 0; i < p->n_cfg_attrs; i++) {
+        Py_VISIT(p->cfg_attrs[i].key);
+        Py_VISIT(p->cfg_attrs[i].vc.expected);
+    }
+    if (p->cfg_kw_checks) {
+        for (Py_ssize_t i = 0; i < p->n_cfg_kw; i++) {
+            Py_VISIT(p->cfg_kw_checks[i].key);
+            Py_VISIT(p->cfg_kw_checks[i].vc.expected);
+        }
+    }
+    if (p->extra_at) {
+        for (Py_ssize_t i = 0; i < p->n_extra_at; i++) {
+            Py_VISIT(p->extra_at[i].kw_key);
+            Py_VISIT((PyObject *)p->extra_at[i].vtype);
+            Py_VISIT(p->extra_at[i].exp_dt);
+        }
+    }
+    if (p->at_key_elems) {
+        for (Py_ssize_t i = 0; i < p->n_at_key; i++) {
+            Py_VISIT(p->at_key_elems[i].kw_key);
+            Py_VISIT(p->at_key_elems[i].const_obj);
+        }
+    }
+    if (p->consts) {
+        for (Py_ssize_t i = 0; i < p->n_consts; i++) {
+            Py_VISIT(p->consts[i].kw_key);
+            Py_VISIT(p->consts[i].vc.expected);
+        }
+    }
+    if (p->vars) {
+        for (Py_ssize_t i = 0; i < p->n_vars; i++) {
+            Py_VISIT(p->vars[i].kw_key);
+            Py_VISIT((PyObject *)p->vars[i].vtype);
+            Py_VISIT(p->vars[i].exp_dt);
+        }
+    }
+    if (p->scalars) {
+        for (Py_ssize_t i = 0; i < p->n_scalars; i++) {
+            Py_VISIT(p->scalars[i].kw_key);
+            Py_VISIT(p->scalars[i].const_val);
+        }
+    }
+    if (p->extra_kw_keys) {
+        for (Py_ssize_t i = 0; i < p->n_extra_kw; i++) {
+            Py_VISIT(p->extra_kw_keys[i]);
+        }
+    }
+    if (p->dyn_meta) {
+        for (Py_ssize_t i = 0; i < p->n_dyn_meta; i++) {
+            Py_VISIT(p->dyn_meta[i].name);
+        }
+    }
+    return 0;
+}
+
+static int FastPlan_clear(FastPlan *p) {
+    Py_CLEAR(p->bmod_dict);
+    Py_CLEAR(p->env_data);
+    Py_CLEAR(p->bscope);
+    Py_CLEAR(p->cs);
+    Py_CLEAR(p->gcap);
+    Py_CLEAR(p->scap);
+    Py_CLEAR(p->jt_cur_dev);
+    Py_CLEAR(p->sync_fn);
+    Py_CLEAR(p->preserve_fn);
+    Py_CLEAR(p->jt_flags);
+    Py_CLEAR(p->def_compile);
+    Py_CLEAR(p->def_drv);
+    Py_CLEAR(p->def_guard);
+    Py_CLEAR(p->def_stats);
+    Py_CLEAR(p->jitfn);
+    Py_CLEAR(p->owner_cls);
+    Py_CLEAR(p->jitfn_cls);
+    Py_CLEAR(p->compile_cache);
+    Py_CLEAR(p->compile_key);
+    Py_CLEAR(p->info);
+    Py_CLEAR(p->driver_insts);
+    Py_CLEAR(p->drv);
+    Py_CLEAR(p->params_ref);
+    Py_CLEAR(p->sig_ref);
+    Py_CLEAR(p->launch_dev_obj);
+    Py_CLEAR(p->err_cls);
+    Py_CLEAR(p->meta_template);
+    Py_CLEAR(p->exp_cfg);
+    Py_CLEAR(p->exp_cfg_cls);
+    Py_CLEAR(p->orig_all_kw);
+    Py_CLEAR(p->exp_ckw);
+    Py_CLEAR(p->static_at_key);
+
+    for (int i = 0; i < p->n_cfg_attrs; i++) {
+        Py_CLEAR(p->cfg_attrs[i].key);
+        Py_CLEAR(p->cfg_attrs[i].vc.expected);
+    }
+    if (p->cfg_kw_checks) {
+        for (Py_ssize_t i = 0; i < p->n_cfg_kw; i++) {
+            Py_CLEAR(p->cfg_kw_checks[i].key);
+            Py_CLEAR(p->cfg_kw_checks[i].vc.expected);
+        }
+    }
+    if (p->extra_at) {
+        for (Py_ssize_t i = 0; i < p->n_extra_at; i++) {
+            Py_CLEAR(p->extra_at[i].kw_key);
+            Py_CLEAR(p->extra_at[i].vtype);
+            Py_CLEAR(p->extra_at[i].exp_dt);
+        }
+    }
+    if (p->at_key_elems) {
+        for (Py_ssize_t i = 0; i < p->n_at_key; i++) {
+            Py_CLEAR(p->at_key_elems[i].kw_key);
+            Py_CLEAR(p->at_key_elems[i].const_obj);
+        }
+    }
+    if (p->consts) {
+        for (Py_ssize_t i = 0; i < p->n_consts; i++) {
+            Py_CLEAR(p->consts[i].kw_key);
+            Py_CLEAR(p->consts[i].vc.expected);
+        }
+    }
+    if (p->vars) {
+        for (Py_ssize_t i = 0; i < p->n_vars; i++) {
+            Py_CLEAR(p->vars[i].kw_key);
+            Py_CLEAR(p->vars[i].vtype);
+            Py_CLEAR(p->vars[i].exp_dt);
+        }
+    }
+    if (p->scalars) {
+        for (Py_ssize_t i = 0; i < p->n_scalars; i++) {
+            Py_CLEAR(p->scalars[i].kw_key);
+            Py_CLEAR(p->scalars[i].const_val);
+        }
+    }
+    if (p->extra_kw_keys) {
+        for (Py_ssize_t i = 0; i < p->n_extra_kw; i++) {
+            Py_CLEAR(p->extra_kw_keys[i]);
+        }
+    }
+    if (p->dyn_meta) {
+        for (Py_ssize_t i = 0; i < p->n_dyn_meta; i++) {
+            Py_CLEAR(p->dyn_meta[i].name);
+        }
+    }
+    return 0;
+}
+
+static void FastPlan_dealloc(FastPlan *p) {
+    PyObject_GC_UnTrack(p);
+    FastPlan_clear(p);
+    PyMem_Free(p->cfg_kw_checks); p->cfg_kw_checks = NULL;
+    PyMem_Free(p->extra_at); p->extra_at = NULL;
+    PyMem_Free(p->at_key_elems); p->at_key_elems = NULL;
+    PyMem_Free(p->consts); p->consts = NULL;
+    PyMem_Free(p->vars); p->vars = NULL;
+    PyMem_Free(p->scalars); p->scalars = NULL;
+    PyMem_Free(p->extra_kw_keys); p->extra_kw_keys = NULL;
+    PyMem_Free(p->dyn_meta); p->dyn_meta = NULL;
+    PyObject_GC_Del(p);
+}
+
+static PyTypeObject FastPlanType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "_fastlaunch.FastPlan",
+    .tp_basicsize = sizeof(FastPlan),
+    .tp_itemsize = 0,
+    .tp_dealloc = (destructor)FastPlan_dealloc,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)FastPlan_traverse,
+    .tp_clear = (inquiry)FastPlan_clear,
+};
+
+static PyObject *intern_unicode_ref(PyObject *obj) {
+    if (!PyUnicode_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "expected str key");
+        return NULL;
+    }
+    Py_INCREF(obj);
+    PyUnicode_InternInPlace(&obj);
+    return obj;
+}
+
+static PyObject *dict_req(PyObject *d, const char *name) {
+    PyObject *v = PyDict_GetItemString(d, name);
+    if (!v) {
+        PyErr_Format(PyExc_KeyError, "missing FastPlan spec key '%s'", name);
+        return NULL;
+    }
+    return v;
+}
+
+#define SET_OWNED_FIELD(dst, key) do { \
+    PyObject *_v = dict_req(spec, (key)); \
+    if (!_v) goto fail; \
+    Py_INCREF(_v); \
+    (dst) = _v; \
+} while (0)
+
+/* Build a FastPlan from a specification dict constructed by backend.py. */
+static PyObject *make_plan(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 1 || !PyDict_CheckExact(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "make_plan(spec_dict) expects a dict");
+        return NULL;
+    }
+    if (init_keys() != 0) return NULL;
+    PyObject *spec = args[0];
+
+    FastPlan *p = PyObject_GC_New(FastPlan, &FastPlanType);
+    if (!p) return NULL;
+    memset((char *)p + sizeof(PyObject), 0, sizeof(FastPlan) - sizeof(PyObject));
+    PyObject_GC_Track(p);
+
+    PyObject *v;
+    v = dict_req(spec, "mode"); if (!v) goto fail;
+    p->mode = (int)PyLong_AsLong(v);
+    if (p->mode != FP_MODE_AT && p->mode != FP_MODE_HEUR) {
+        PyErr_SetString(PyExc_ValueError, "invalid FastPlan mode");
+        goto fail;
+    }
+    v = dict_req(spec, "n_pos"); if (!v) goto fail;
+    p->n_pos = PyLong_AsSsize_t(v);
+    v = dict_req(spec, "n_kw"); if (!v) goto fail;
+    p->n_kw = PyLong_AsSsize_t(v);
+    v = dict_req(spec, "has_warmup_kw"); if (!v) goto fail;
+    p->has_warmup_kw = PyObject_IsTrue(v);
+    v = dict_req(spec, "is_callable_grid"); if (!v) goto fail;
+    p->is_callable_grid = PyObject_IsTrue(v);
+    if (PyErr_Occurred()) goto fail;
+
+    SET_OWNED_FIELD(p->bmod_dict, "bmod_dict");
+    if (!PyDict_CheckExact(p->bmod_dict)) {
+        PyErr_SetString(PyExc_TypeError, "bmod_dict must be dict");
+        goto fail;
+    }
+    SET_OWNED_FIELD(p->env_data, "env_data");
+    SET_OWNED_FIELD(p->bscope, "bscope");
+    SET_OWNED_FIELD(p->cs, "cs");
+    SET_OWNED_FIELD(p->gcap, "gcap");
+    SET_OWNED_FIELD(p->scap, "scap");
+    SET_OWNED_FIELD(p->jt_cur_dev, "jt_cur_dev");
+    SET_OWNED_FIELD(p->sync_fn, "sync_fn");
+    SET_OWNED_FIELD(p->preserve_fn, "preserve_fn");
+    SET_OWNED_FIELD(p->jt_flags, "jt_flags");
+    SET_OWNED_FIELD(p->def_compile, "def_compile");
+    SET_OWNED_FIELD(p->def_drv, "def_drv");
+    SET_OWNED_FIELD(p->def_guard, "def_guard");
+    SET_OWNED_FIELD(p->def_stats, "def_stats");
+    SET_OWNED_FIELD(p->jitfn, "jitfn");
+    SET_OWNED_FIELD(p->compile_cache, "compile_cache");
+    SET_OWNED_FIELD(p->compile_key, "compile_key");
+    SET_OWNED_FIELD(p->info, "info");
+    SET_OWNED_FIELD(p->driver_insts, "driver_insts");
+    SET_OWNED_FIELD(p->drv, "drv");
+    SET_OWNED_FIELD(p->params_ref, "params_ref");
+    SET_OWNED_FIELD(p->sig_ref, "sig_ref");
+    SET_OWNED_FIELD(p->launch_dev_obj, "launch_dev");
+    SET_OWNED_FIELD(p->err_cls, "err_cls");
+
+    v = dict_req(spec, "owner_cls"); if (!v || !PyType_Check(v)) goto fail;
+    Py_INCREF(v); p->owner_cls = (PyTypeObject *)v;
+    p->owner_cls_ver = p->owner_cls->tp_version_tag;
+    /* Refuse C plan if owner or jitfn classes use data descriptors for checked attrs. */
+    if (has_data_descr(p->owner_cls, s_fn) ||
+        (p->mode == FP_MODE_AT && (has_data_descr(p->owner_cls, s_cache) ||
+                                   has_data_descr(p->owner_cls, s_best_config)))) {
+        Py_DECREF(p);
+        Py_RETURN_NONE;
+    }
+    p->jitfn_cls = Py_TYPE(p->jitfn);
+    Py_INCREF((PyObject *)p->jitfn_cls);
+    p->jitfn_cls_ver = p->jitfn_cls->tp_version_tag;
+    if (has_data_descr(p->jitfn_cls, s_params) || has_data_descr(p->jitfn_cls, s_signature)) {
+        Py_DECREF(p);
+        Py_RETURN_NONE;
+    }
+
+    if (!PyDict_CheckExact(p->compile_cache) || !PyDict_CheckExact(p->driver_insts)) {
+        PyErr_SetString(PyExc_TypeError, "compile_cache and driver_insts must be dicts");
+        goto fail;
+    }
+
+    p->launch_dev = (int)PyLong_AsLong(p->launch_dev_obj);
+    v = dict_req(spec, "func_val"); if (!v) goto fail;
+    p->func_ptr = (void *)(uintptr_t)PyLong_AsUnsignedLongLong(v);
+    v = dict_req(spec, "bx"); if (!v) goto fail;
+    if (parse_u32(v, &p->bx) != 0) goto fail;
+    v = dict_req(spec, "shared"); if (!v) goto fail;
+    if (parse_u32(v, &p->shared) != 0) goto fail;
+    v = dict_req(spec, "stream"); if (!v) goto fail;
+    p->stream_ptr = (void *)(uintptr_t)PyLong_AsUnsignedLongLong(v);
+    v = dict_req(spec, "total_slots"); if (!v) goto fail;
+    p->total_slots = (int)PyLong_AsLong(v);
+    v = dict_req(spec, "n_null_scratch"); if (!v) goto fail;
+    p->n_null_scratch = (int)PyLong_AsLong(v);
+    if (PyErr_Occurred()) goto fail;
+    if (p->total_slots < 0 || p->total_slots > FP_MAX_SLOTS ||
+        p->n_null_scratch < 0 || p->n_null_scratch > p->total_slots) {
+        PyErr_SetString(PyExc_ValueError, "invalid slot counts");
+        goto fail;
+    }
+
+    if (p->is_callable_grid) {
+        SET_OWNED_FIELD(p->meta_template, "meta_template");
+        if (!PyDict_CheckExact(p->meta_template)) {
+            PyErr_SetString(PyExc_TypeError, "meta_template must be dict");
+            goto fail;
+        }
+    }
+
+    /* const_checks */
+    v = dict_req(spec, "const_checks"); if (!v) goto fail;
+    if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
+    p->n_consts = PySequence_Fast_GET_SIZE(v);
+    if (p->n_consts > 0) {
+        p->consts = PyMem_Calloc((size_t)p->n_consts, sizeof(ConstCheckSpec));
+        if (!p->consts) { PyErr_NoMemory(); goto fail; }
+        PyObject **items = PySequence_Fast_ITEMS(v);
+        for (Py_ssize_t i = 0; i < p->n_consts; i++) {
+            PyObject *it = items[i];
+            if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) != 3) goto fail;
+            p->consts[i].is_kw = PyObject_IsTrue(PyTuple_GET_ITEM(it, 0));
+            if (p->consts[i].is_kw) {
+                p->consts[i].kw_key = intern_unicode_ref(PyTuple_GET_ITEM(it, 1));
+                if (!p->consts[i].kw_key) goto fail;
+            } else {
+                p->consts[i].pos_idx = PyLong_AsSsize_t(PyTuple_GET_ITEM(it, 1));
+                if (p->consts[i].pos_idx < 0 || p->consts[i].pos_idx >= p->n_pos) goto fail;
+            }
+            init_value_check(&p->consts[i].vc, PyTuple_GET_ITEM(it, 2));
+        }
+    }
+
+    /* var_specs */
+    v = dict_req(spec, "var_specs"); if (!v) goto fail;
+    if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
+    p->n_vars = PySequence_Fast_GET_SIZE(v);
+    if (p->n_vars > FP_MAX_SLOTS) goto fail;
+    if (p->n_vars > 0) {
+        p->vars = PyMem_Calloc((size_t)p->n_vars, sizeof(VarSpec));
+        if (!p->vars) { PyErr_NoMemory(); goto fail; }
+        PyObject **items = PySequence_Fast_ITEMS(v);
+        for (Py_ssize_t i = 0; i < p->n_vars; i++) {
+            PyObject *it = items[i];
+            if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) != 6) goto fail;
+            VarSpec *vs = &p->vars[i];
+            vs->is_kw = PyObject_IsTrue(PyTuple_GET_ITEM(it, 0));
+            if (vs->is_kw) {
+                vs->kw_key = intern_unicode_ref(PyTuple_GET_ITEM(it, 1));
+                if (!vs->kw_key) goto fail;
+            } else {
+                vs->pos_idx = PyLong_AsSsize_t(PyTuple_GET_ITEM(it, 1));
+                if (vs->pos_idx < 0 || vs->pos_idx >= p->n_pos) goto fail;
+            }
+            PyObject *vt = PyTuple_GET_ITEM(it, 2);
+            if (!PyType_Check(vt)) goto fail;
+            Py_INCREF(vt);
+            vs->vtype = (PyTypeObject *)vt;
+            vs->vtype_ver = vs->vtype->tp_version_tag;
+            vs->exp_dt = PyTuple_GET_ITEM(it, 3);
+            Py_INCREF(vs->exp_dt);
+            vs->exp_align = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 4));
+            vs->slot_idx = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 5));
+            if (PyErr_Occurred() || vs->slot_idx < 0 || vs->slot_idx >= p->total_slots) goto fail;
+            if (vs->vtype_ver != 0) {
+                resolve_getset(vs->vtype, s_dtype, &vs->get_dtype, &vs->clo_dtype);
+                resolve_getset(vs->vtype, s_device_id, &vs->get_dev_id, &vs->clo_dev_id);
+                resolve_getset(vs->vtype, s_placement_backend, &vs->get_pb, &vs->clo_pb);
+                resolve_getset(vs->vtype, s_is_finished, &vs->get_fin, &vs->clo_fin);
+                resolve_getset(vs->vtype, s_device_ptr_ready, &vs->get_ptr, &vs->clo_ptr);
+                resolve_numel(vs->vtype, &vs->fn_numel, &vs->numel_noargs);
+            }
+        }
+    }
+
+    /* scalar_specs: (is_kw_mode, key_or_idx, const_val, exp_type, pack_kind,
+     *                exp_div16, has_bounds, is_u64, u64_lo, int_lo, int_hi_incl,
+     *                has_excl, excl_lo, excl_hi_incl, slot_idx) */
+    v = dict_req(spec, "scalar_specs"); if (!v) goto fail;
+    if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
+    p->n_scalars = PySequence_Fast_GET_SIZE(v);
+    if (p->n_scalars > FP_MAX_SLOTS) goto fail;
+    if (p->n_scalars > 0) {
+        p->scalars = PyMem_Calloc((size_t)p->n_scalars, sizeof(ScalarSpec));
+        if (!p->scalars) { PyErr_NoMemory(); goto fail; }
+        PyObject **items = PySequence_Fast_ITEMS(v);
+        for (Py_ssize_t i = 0; i < p->n_scalars; i++) {
+            PyObject *it = items[i];
+            if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) != 15) goto fail;
+            ScalarSpec *ss = &p->scalars[i];
+            ss->is_kw = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 0));
+            if (ss->is_kw == 1) {
+                ss->kw_key = intern_unicode_ref(PyTuple_GET_ITEM(it, 1));
+                if (!ss->kw_key) goto fail;
+            } else if (ss->is_kw == 0) {
+                ss->pos_idx = PyLong_AsSsize_t(PyTuple_GET_ITEM(it, 1));
+                if (ss->pos_idx < 0 || ss->pos_idx >= p->n_pos) goto fail;
+            } else if (ss->is_kw == 2) {
+                ss->const_val = PyTuple_GET_ITEM(it, 2);
+                Py_INCREF(ss->const_val);
+            } else {
+                goto fail;
+            }
+            ss->exp_type = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 3));
+            ss->pack_kind = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 4));
+            ss->exp_div16 = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 5));
+            ss->has_bounds = PyObject_IsTrue(PyTuple_GET_ITEM(it, 6));
+            ss->is_u64 = PyObject_IsTrue(PyTuple_GET_ITEM(it, 7));
+            if (ss->is_u64) {
+                ss->u64_lo = (uint64_t)PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(it, 8));
+            } else if (ss->has_bounds) {
+                ss->int_lo = PyLong_AsLongLong(PyTuple_GET_ITEM(it, 9));
+                ss->int_hi_incl = PyLong_AsLongLong(PyTuple_GET_ITEM(it, 10));
+            }
+            ss->has_excl = PyObject_IsTrue(PyTuple_GET_ITEM(it, 11));
+            if (ss->has_excl) {
+                ss->excl_lo = PyLong_AsLongLong(PyTuple_GET_ITEM(it, 12));
+                ss->excl_hi_incl = PyLong_AsLongLong(PyTuple_GET_ITEM(it, 13));
+            }
+            ss->slot_idx = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 14));
+            if (PyErr_Occurred() || ss->slot_idx < 0 || ss->slot_idx >= p->total_slots) goto fail;
+        }
+    }
+
+    /* extra_kw_keys */
+    v = dict_req(spec, "extra_kw_keys"); if (!v) goto fail;
+    if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
+    p->n_extra_kw = PySequence_Fast_GET_SIZE(v);
+    if (p->n_extra_kw > 0) {
+        p->extra_kw_keys = PyMem_Calloc((size_t)p->n_extra_kw, sizeof(PyObject *));
+        if (!p->extra_kw_keys) { PyErr_NoMemory(); goto fail; }
+        PyObject **items = PySequence_Fast_ITEMS(v);
+        for (Py_ssize_t i = 0; i < p->n_extra_kw; i++) {
+            p->extra_kw_keys[i] = intern_unicode_ref(items[i]);
+            if (!p->extra_kw_keys[i]) goto fail;
+        }
+    }
+
+    /* dyn_meta */
+    v = dict_req(spec, "dyn_meta"); if (!v) goto fail;
+    if (!PyList_CheckExact(v) && !PyTuple_CheckExact(v)) goto fail;
+    p->n_dyn_meta = PySequence_Fast_GET_SIZE(v);
+    if (p->n_dyn_meta > 0) {
+        p->dyn_meta = PyMem_Calloc((size_t)p->n_dyn_meta, sizeof(DynMetaSpec));
+        if (!p->dyn_meta) { PyErr_NoMemory(); goto fail; }
+        PyObject **items = PySequence_Fast_ITEMS(v);
+        for (Py_ssize_t i = 0; i < p->n_dyn_meta; i++) {
+            PyObject *it = items[i];
+            if (!PyTuple_CheckExact(it) || PyTuple_GET_SIZE(it) != 3) goto fail;
+            p->dyn_meta[i].name = intern_unicode_ref(PyTuple_GET_ITEM(it, 0));
+            if (!p->dyn_meta[i].name) goto fail;
+            p->dyn_meta[i].is_var = PyObject_IsTrue(PyTuple_GET_ITEM(it, 1));
+            p->dyn_meta[i].idx = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 2));
+            if (PyErr_Occurred()) goto fail;
+            if (p->dyn_meta[i].is_var) {
+                if (p->dyn_meta[i].idx < 0 || p->dyn_meta[i].idx >= p->n_vars) goto fail;
+            } else {
+                if (p->dyn_meta[i].idx < 0 || p->dyn_meta[i].idx >= p->n_scalars) goto fail;
+            }
+        }
+    }
+
+    /* Autotuner-only fields */
+    if (p->mode == FP_MODE_AT) {
+        SET_OWNED_FIELD(p->exp_cfg, "exp_cfg");
+        v = dict_req(spec, "exp_cfg_cls"); if (!v || !PyType_Check(v)) goto fail;
+        Py_INCREF(v); p->exp_cfg_cls = (PyTypeObject *)v;
+        p->exp_cfg_cls_ver = p->exp_cfg_cls->tp_version_tag;
+        if (has_data_descr(p->exp_cfg_cls, s_pre_hook) ||
+            has_data_descr(p->exp_cfg_cls, s_ir_override) ||
+            has_data_descr(p->exp_cfg_cls, s_kwargs)) {
+            Py_DECREF(p);
+            Py_RETURN_NONE;
+        }
+        SET_OWNED_FIELD(p->orig_all_kw, "orig_all_kw");
+        SET_OWNED_FIELD(p->exp_ckw, "exp_ckw");
+
+        v = dict_req(spec, "cfg_attrs"); if (!v) goto fail;
+        Py_ssize_t nca = PySequence_Fast_GET_SIZE(v);
+        if (nca > 4) goto fail;
+        p->n_cfg_attrs = (int)nca;
+        PyObject **ca_items = PySequence_Fast_ITEMS(v);
+        for (int i = 0; i < p->n_cfg_attrs; i++) {
+            PyObject *it = ca_items[i];
+            p->cfg_attrs[i].key = intern_unicode_ref(PyTuple_GET_ITEM(it, 0));
+            if (!p->cfg_attrs[i].key) goto fail;
+            if (has_data_descr(p->exp_cfg_cls, p->cfg_attrs[i].key)) {
+                Py_DECREF(p);
+                Py_RETURN_NONE;
+            }
+            init_value_check(&p->cfg_attrs[i].vc, PyTuple_GET_ITEM(it, 1));
+        }
+
+        v = dict_req(spec, "cfg_kw_checks"); if (!v) goto fail;
+        p->n_cfg_kw = PySequence_Fast_GET_SIZE(v);
+        if (p->n_cfg_kw > 0) {
+            p->cfg_kw_checks = PyMem_Calloc((size_t)p->n_cfg_kw, sizeof(NamedValueCheck));
+            if (!p->cfg_kw_checks) { PyErr_NoMemory(); goto fail; }
+            PyObject **ck_items = PySequence_Fast_ITEMS(v);
+            for (Py_ssize_t i = 0; i < p->n_cfg_kw; i++) {
+                PyObject *it = ck_items[i];
+                p->cfg_kw_checks[i].key = intern_unicode_ref(PyTuple_GET_ITEM(it, 0));
+                if (!p->cfg_kw_checks[i].key) goto fail;
+                init_value_check(&p->cfg_kw_checks[i].vc, PyTuple_GET_ITEM(it, 1));
+            }
+        }
+
+        v = dict_req(spec, "extra_at"); if (!v) goto fail;
+        p->n_extra_at = PySequence_Fast_GET_SIZE(v);
+        if (p->n_extra_at > 0) {
+            p->extra_at = PyMem_Calloc((size_t)p->n_extra_at, sizeof(ExtraATCheck));
+            if (!p->extra_at) { PyErr_NoMemory(); goto fail; }
+            PyObject **ea_items = PySequence_Fast_ITEMS(v);
+            for (Py_ssize_t i = 0; i < p->n_extra_at; i++) {
+                PyObject *it = ea_items[i];
+                ExtraATCheck *ec = &p->extra_at[i];
+                ec->is_kw = PyObject_IsTrue(PyTuple_GET_ITEM(it, 0));
+                if (ec->is_kw) {
+                    ec->kw_key = intern_unicode_ref(PyTuple_GET_ITEM(it, 1));
+                    if (!ec->kw_key) goto fail;
+                } else {
+                    ec->pos_idx = PyLong_AsSsize_t(PyTuple_GET_ITEM(it, 1));
+                    if (ec->pos_idx < 0 || ec->pos_idx >= p->n_pos) goto fail;
+                }
+                ec->kind = (int)PyLong_AsLong(PyTuple_GET_ITEM(it, 2));
+                if (ec->kind == 1) {
+                    PyObject *vt = PyTuple_GET_ITEM(it, 3);
+                    if (!PyType_Check(vt)) goto fail;
+                    Py_INCREF(vt); ec->vtype = (PyTypeObject *)vt;
+                    ec->vtype_ver = ec->vtype->tp_version_tag;
+                    ec->exp_dt = PyTuple_GET_ITEM(it, 4);
+                    Py_INCREF(ec->exp_dt);
+                    if (ec->vtype_ver != 0) {
+                        resolve_getset(ec->vtype, s_dtype, &ec->get_dtype, &ec->clo_dtype);
+                    }
+                }
+            }
+        }
+
+        v = dict_req(spec, "static_at_key"); if (!v) goto fail;
+        if (v != Py_None) {
+            if (!PyTuple_CheckExact(v)) goto fail;
+            Py_INCREF(v);
+            p->static_at_key = v;
+        } else {
+            v = dict_req(spec, "at_key_elems"); if (!v) goto fail;
+            p->n_at_key = PySequence_Fast_GET_SIZE(v);
+            if (p->n_at_key > 0) {
+                p->at_key_elems = PyMem_Calloc((size_t)p->n_at_key, sizeof(ATKeyElem));
+                if (!p->at_key_elems) { PyErr_NoMemory(); goto fail; }
+                PyObject **ak_items = PySequence_Fast_ITEMS(v);
+                for (Py_ssize_t i = 0; i < p->n_at_key; i++) {
+                    PyObject *it = ak_items[i];
+                    ATKeyElem *ke = &p->at_key_elems[i];
+                    ke->is_const = PyObject_IsTrue(PyTuple_GET_ITEM(it, 0));
+                    if (ke->is_const) {
+                        ke->const_obj = PyTuple_GET_ITEM(it, 1);
+                        Py_INCREF(ke->const_obj);
+                    } else {
+                        ke->is_kw = PyObject_IsTrue(PyTuple_GET_ITEM(it, 1));
+                        if (ke->is_kw) {
+                            ke->kw_key = intern_unicode_ref(PyTuple_GET_ITEM(it, 2));
+                            if (!ke->kw_key) goto fail;
+                        } else {
+                            ke->pos_idx = PyLong_AsSsize_t(PyTuple_GET_ITEM(it, 2));
+                            if (ke->pos_idx < 0 || ke->pos_idx >= p->n_pos) goto fail;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return (PyObject *)p;
+
+fail:
+    if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_ValueError, "invalid FastPlan specification");
+    }
+    Py_DECREF(p);
+    return NULL;
+}
+
+#undef SET_OWNED_FIELD
+
+/* dispatch_plans(plans_list, owner, args_tuple, kwargs_dict) -> bool */
+static PyObject *dispatch_plans(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "dispatch_plans(plans, owner, args, kwargs) takes 4 arguments");
+        return NULL;
+    }
+    PyObject *plans = args[0];
+    PyObject *owner = args[1];
+    PyObject *call_args = args[2];
+    PyObject *call_kwargs = args[3];
+    if (!PyList_CheckExact(plans) || !PyTuple_CheckExact(call_args) || !PyDict_CheckExact(call_kwargs)) {
+        Py_RETURN_FALSE;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(plans);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *item = PyList_GET_ITEM(plans, i);
+        if (!Py_IS_TYPE(item, &FastPlanType)) continue;
+        Py_INCREF(item);
+        int rc = fast_plan_exec((FastPlan *)item, owner, call_args, call_kwargs);
+        Py_DECREF(item);
+        if (rc < 0) return NULL;
+        if (rc > 0) {
+            if (i > 1 && i < PyList_GET_SIZE(plans) && PyList_GET_ITEM(plans, i) == item) {
+                PyObject *first = PyList_GET_ITEM(plans, 0);
+                PyList_SET_ITEM(plans, 0, item);
+                PyList_SET_ITEM(plans, i, first);
+            }
+            Py_RETURN_TRUE;
+        }
+    }
+    Py_RETURN_FALSE;
+}
+
 static PyMethodDef methods[] = {
-    {"launch", (PyCFunction)fast_launch, METH_FASTCALL,
+    {"launch", (PyCFunction)(void (*)(void))fast_launch, METH_FASTCALL,
      "cuLaunchKernel(fn, grid, block, shared, stream, values)"},
-    {"env_ok", (PyCFunction)fast_env_ok, METH_FASTCALL,
+    {"env_ok", (PyCFunction)(void (*)(void))fast_env_ok, METH_FASTCALL,
      "Check direct fast-launch environment flags in C"},
+    {"make_plan", (PyCFunction)(void (*)(void))make_plan, METH_FASTCALL,
+     "Compile a C-level FastPlan for Autotuner or Heuristics direct launch"},
+    {"dispatch_plans", (PyCFunction)(void (*)(void))dispatch_plans, METH_FASTCALL,
+     "Dispatch a list of C FastPlans with MRU promotion"},
     {NULL, NULL, 0, NULL},
 };
 
 static struct PyModuleDef module = {
     PyModuleDef_HEAD_INIT, "_fastlaunch", NULL, -1, methods,
+    NULL, NULL, NULL, NULL,
 };
 
 PyMODINIT_FUNC PyInit__fastlaunch(void) {
-    return PyModule_Create(&module);
+    if (PyType_Ready(&FastPlanType) < 0) {
+        return NULL;
+    }
+    PyObject *m = PyModule_Create(&module);
+    if (!m) return NULL;
+    Py_INCREF(&FastPlanType);
+    if (PyModule_AddObject(m, "FastPlan", (PyObject *)&FastPlanType) < 0) {
+        Py_DECREF(&FastPlanType);
+        Py_DECREF(m);
+        return NULL;
+    }
+    return m;
 }

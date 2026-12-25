@@ -862,6 +862,9 @@ def empty(*args, **kwargs):
 _PY_EMPTY = empty
 
 
+_NANO_STR_CACHE = {}
+
+
 def _cuda_like_delegate_matches(name, state):
     impl = state.get("factory_implementations", {}).get(name)
     if name == "empty_like":
@@ -872,24 +875,52 @@ def _cuda_like_delegate_matches(name, state):
     return _is_stock_constructor_partial(name, impl)
 
 
-def _has_canonical_contiguous_strides(x):
+def _canonical_contiguous_shape(x):
     if not x._storage_is_contiguous():
-        return False
-    sh = x.shape
+        return None
+    sh = tuple(x.shape)
     nd = len(sh)
-    if nd <= 1:
-        return True
-    if 1 not in sh and 0 not in sh:
-        return True
+    if nd <= 1 or (1 not in sh and 0 not in sh):
+        return sh
     st = x._storage_strides()
     if len(st) != nd:
-        return False
+        return None
     exp = 1
     for i in range(nd - 1, -1, -1):
         if st[i] != exp:
-            return False
+            return None
         exp *= sh[i]
-    return True
+    return sh
+
+
+def _has_canonical_contiguous_strides(x):
+    return _canonical_contiguous_shape(x) is not None
+
+
+def _resolve_fast_dtype_name(req_dtype):
+    t = type(req_dtype)
+    if t is str:
+        return req_dtype
+    if t is _NANO_STRING_TYPE:
+        e = _NANO_STR_CACHE.get(id(req_dtype))
+        if e is not None and e[0] is req_dtype:
+            return e[1]
+        dt_name = str(req_dtype)
+        if len(_NANO_STR_CACHE) < 128:
+            _NANO_STR_CACHE[id(req_dtype)] = (req_dtype, dt_name)
+        return dt_name
+    try:
+        dt_name = _EMPTY_DTYPE_CACHE.get(req_dtype)
+    except TypeError:
+        dt_name = None
+    if dt_name is None:
+        try:
+            dt_name = _dtype_to_str(req_dtype)
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return None
+        if type(dt_name) is str and len(_EMPTY_DTYPE_CACHE) < 128:
+            _EMPTY_DTYPE_CACHE[req_dtype] = dt_name
+    return dt_name
 
 
 def _try_cuda_fast_like(name, fast_fn, x, kwargs):
@@ -897,82 +928,103 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
     if target is None:
         return None
     _, tensor_type, namespace, state = target
-    if (type(x) is not tensor_type
-            or getattr(namespace, "Var", None) is not tensor_type
-            or getattr(x, "_is_meta", False)
-            or getattr(x, "_jittor_torch_meta", False)
-            or getattr(x, "_jittor_torch_meta_data", False)
-            or not _cuda_like_delegate_matches(name, state)):
+    if type(x) is not tensor_type or namespace.__dict__.get("Var") is not tensor_type:
+        return None
+    if x._is_meta:
+        return None
+    xd = x.__dict__
+    if xd and ("_jittor_torch_meta" in xd or "_jittor_torch_meta_data" in xd):
+        if xd.get("_jittor_torch_meta") or xd.get("_jittor_torch_meta_data"):
+            return None
+    if name == "empty_like":
+        if (_fresh_cuda_empty is not _ORIG_FRESH_CUDA_EMPTY
+                or state.get("factory_implementations", {}).get("empty_like") is not _empty_like_implementation):
+            return None
+    elif not _is_stock_constructor_partial(name, state.get("factory_implementations", {}).get(name)):
         return None
     if not kwargs:
-        pb = int(x.placement_backend)
-        if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not _has_canonical_contiguous_strides(x):
+        pb = x.placement_backend
+        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
             return None
-        req_dtype = x.dtype
-        dev_id = int(x.device_id)
+        sh = _canonical_contiguous_shape(x)
+        if sh is None:
+            return None
+        dt_name = _resolve_fast_dtype_name(x.dtype)
+        return fast_fn(sh, dt_name, tensor_type, x.device_id) if type(dt_name) is str else None
+    if len(kwargs) == 1 and "dtype" in kwargs:
+        pb = x.placement_backend
+        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+            return None
+        sh = _canonical_contiguous_shape(x)
+        if sh is None:
+            return None
+        req_dtype = kwargs["dtype"]
+        dt_name = _resolve_fast_dtype_name(x.dtype if req_dtype is None else req_dtype)
+        return fast_fn(sh, dt_name, tensor_type, x.device_id) if type(dt_name) is str else None
+    if (not (kwargs.keys() <= _EMPTY_LIKE_FAST_KWARGS)
+            or kwargs.get("requires_grad", False) is not False
+            or kwargs.get("pin_memory", False) is not False):
+        return None
+    mf = kwargs.get("memory_format")
+    if mf is None or mf == "preserve_format":
+        sh = _canonical_contiguous_shape(x)
+        if sh is None:
+            return None
+    elif mf == "contiguous_format":
+        sh = tuple(x.shape)
     else:
-        if len(kwargs) == 1 and "dtype" in kwargs:
-            pb = int(x.placement_backend)
-            if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not _has_canonical_contiguous_strides(x):
-                return None
-            req_dtype = kwargs["dtype"]
-            if req_dtype is None:
-                req_dtype = x.dtype
-            dev_id = int(x.device_id)
-        else:
-            if (not (kwargs.keys() <= _EMPTY_LIKE_FAST_KWARGS)
-                    or kwargs.get("requires_grad", False) is not False
-                    or kwargs.get("pin_memory", False) is not False):
-                return None
-            mf = kwargs.get("memory_format")
-            if mf is None or mf == "preserve_format":
-                if not _has_canonical_contiguous_strides(x):
-                    return None
-            elif mf != "contiguous_format":
-                return None
-            dev = kwargs.get("device")
-            if dev is None:
-                pb = int(x.placement_backend)
-                if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
-                    return None
-                dev_id = int(x.device_id)
-            else:
-                dev_id = -1 if (type(dev) is str and dev == "cuda") else _parse_cuda_device_id(dev)
-                if dev_id < -1:
-                    return None
-            req_dtype = kwargs.get("dtype")
-            if req_dtype is None:
-                req_dtype = x.dtype
-    if type(req_dtype) is str:
-        dt_name = req_dtype
-    elif type(req_dtype) is _NANO_STRING_TYPE:
-        dt_name = str(req_dtype)
+        return None
+    dev = kwargs.get("device")
+    if dev is None:
+        pb = x.placement_backend
+        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+            return None
+        dev_id = x.device_id
     else:
-        try:
-            dt_name = _EMPTY_DTYPE_CACHE.get(req_dtype)
-        except TypeError:
-            dt_name = None
-        if dt_name is None:
-            try:
-                dt_name = _dtype_to_str(req_dtype)
-            except (TypeError, ValueError, KeyError, AttributeError):
-                return None
-            if type(dt_name) is str and len(_EMPTY_DTYPE_CACHE) < 128:
-                _EMPTY_DTYPE_CACHE[req_dtype] = dt_name
+        dev_id = -1 if (type(dev) is str and dev == "cuda") else _parse_cuda_device_id(dev)
+        if dev_id < -1:
+            return None
+    req_dtype = kwargs.get("dtype")
+    dt_name = _resolve_fast_dtype_name(x.dtype if req_dtype is None else req_dtype)
     if type(dt_name) is str:
-        return fast_fn(tuple(x.shape), dt_name, tensor_type, dev_id)
+        return fast_fn(sh, dt_name, tensor_type, dev_id)
     return None
 
 
 def empty_like(*args, **kwargs):
-    if _ROCM_FACTORY is not None and not kwargs and len(args) == 1:
-        result = _fast_rocm_like("empty_like", args[0], -1)
-        if result is not None:
-            return result
-    if len(args) == 1 and _CUDA_FAST_EMPTY is not None:
-        res = _try_cuda_fast_like("empty_like", _CUDA_FAST_EMPTY, args[0], kwargs)
-        if res is not None:
-            return res
+    if len(args) == 1:
+        if not kwargs:
+            if _ROCM_FACTORY is not None:
+                result = _fast_rocm_like("empty_like", args[0], -1)
+                if result is not None:
+                    return result
+            if _CUDA_FAST_EMPTY is not None:
+                target = _EMPTY_FAST_TARGET
+                if target is not None:
+                    x = args[0]
+                    _, tensor_type, namespace, state = target
+                    if (type(x) is tensor_type
+                            and namespace.__dict__.get("Var") is tensor_type
+                            and not x._is_meta
+                            and _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
+                            and state.get("factory_implementations", {}).get("empty_like") is _empty_like_implementation):
+                        xd = x.__dict__
+                        if not (xd and (xd.get("_jittor_torch_meta") or xd.get("_jittor_torch_meta_data"))):
+                            pb = x.placement_backend
+                            if pb == 1 or (pb == -1 and jt.flags.use_cuda):
+                                sh = _canonical_contiguous_shape(x)
+                                if sh is not None:
+                                    dt = x.dtype
+                                    e = _NANO_STR_CACHE.get(id(dt))
+                                    dt_name = e[1] if (e is not None and e[0] is dt) else _resolve_fast_dtype_name(dt)
+                                    if type(dt_name) is str:
+                                        res = _CUDA_FAST_EMPTY(sh, dt_name, tensor_type, x.device_id)
+                                        if res is not None:
+                                            return res
+        elif _CUDA_FAST_EMPTY is not None:
+            res = _try_cuda_fast_like("empty_like", _CUDA_FAST_EMPTY, args[0], kwargs)
+            if res is not None:
+                return res
     return _invoke_factory("empty_like", args, kwargs)
 
 
@@ -1501,7 +1553,7 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
     elif (implementation is not _empty_like_implementation or len(args) != 1
           or not isinstance(like, jt.Var) or getattr(like, "_is_meta", False)):
         return None
-    elif not jt.flags.no_grad and not like._storage_is_contiguous():
+    elif not jt.flags.no_grad and not _has_canonical_contiguous_strides(like):
         # Densifying in physical axis order may return a view. In grad mode
         # let the existing constructor apply the frontend's leaf policy.
         return None
@@ -1526,10 +1578,12 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
             fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
             if fast is not None:
                 return fast
-        elif like._storage_is_contiguous():
-            fast = _CUDA_FAST_EMPTY(tuple(like.shape), dtype, tensor_type, placement[1])
-            if fast is not None:
-                return fast
+        else:
+            shape_arg = _canonical_contiguous_shape(like)
+            if shape_arg is not None:
+                fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
+                if fast is not None:
+                    return fast
 
     # These built-ins only allocate a fresh leaf. The native constructors
     # still read the frontend and placement, and the leaf is explicitly stopped.

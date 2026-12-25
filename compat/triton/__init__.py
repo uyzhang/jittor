@@ -508,10 +508,28 @@ def _evict_at_config_state(dead_ref, cid, _state=_AUTOTUNER_CONFIG_STATE):
         _state.pop(cid, None)
 
 
+_C_PLANS_KEY = object()
+
+
 def _install_fast_autotuner_hooks(at_mod, _backend=None):
     """Accelerate Triton Autotuner.run (cache hits) and Heuristics.run without altering semantics."""
     _try_ufd_bkey_h = getattr(_backend, "_try_ultra_fast_direct_bkey", None) if _backend is not None else None
     _compile_heur_fused = getattr(_backend, "_compile_heur_fused_fn", None) if _backend is not None else None
+    _compile_heur_c = getattr(_backend, "_compile_heur_c_plan", None) if _backend is not None else None
+    _get_fast_mod_h = getattr(_backend, "_fast_launcher", None) if _backend is not None else None
+    _dispatch_box = [None]
+
+    def _get_dispatch():
+        d = _dispatch_box[0]
+        if d is None and _get_fast_mod_h is not None:
+            fm = _get_fast_mod_h()
+            if fm is not None:
+                d = getattr(fm, "dispatch_plans", None)
+                if d is not None:
+                    _dispatch_box[0] = d
+        return d
+
+    AT = getattr(at_mod, "Autotuner", None)
     Heur = getattr(at_mod, "Heuristics", None)
     if Heur is not None and not getattr(Heur, "_jt_fast_heuristics", False):
         orig_heur_run = Heur.run
@@ -524,21 +542,24 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                 # kwargs is a freshly constructed dict for this call.
                 for v, heur in values.items():
                     kwargs[v] = heur(kwargs)
-                fused = getattr(self, "_jt_heur_fused", None)
+                fn = self.fn
+                if AT is not None and isinstance(fn, AT):
+                    return fn.run(**kwargs)
+                fused = self.__dict__.get("_jt_heur_fused")
                 if fused is not None:
+                    cplans = fused.get(_C_PLANS_KEY)
+                    if cplans is not None:
+                        disp = _dispatch_box[0]
+                        if disp is not None and disp(cplans, self, (), kwargs):
+                            return None
                     kw_keys = tuple(kwargs)
                     flist = fused.get(kw_keys)
                     if flist is not None:
-                        if len(flist) == 1:
-                            if flist[0](self, kwargs):
+                        for fi, ffn in enumerate(flist):
+                            if ffn(self, kwargs):
+                                if fi > 1:
+                                    flist[0], flist[fi] = flist[fi], flist[0]
                                 return None
-                        else:
-                            for fi, ffn in enumerate(flist):
-                                if ffn(self, kwargs):
-                                    if fi > 1:
-                                        flist[0], flist[fi] = flist[fi], flist[0]
-                                    return None
-                fn = self.fn
                 hcache = getattr(fn, "_jt_hot_direct_cache", None)
                 if hcache is not None and _try_ufd_bkey_h is not None:
                     full_kw_keys = tuple(kwargs)
@@ -548,7 +569,21 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                         bkey = (0, tuple(kwargs), callable(grid))
                         matched_desc = _try_ufd_bkey_h(fn, (), kwargs, grid, hcache, bkey)
                         if matched_desc is not None:
-                            if _compile_heur_fused is not None:
+                            cplan = None
+                            if _compile_heur_c is not None and _get_dispatch() is not None:
+                                cplan = _compile_heur_c(self, fn, full_kw_keys, matched_desc)
+                            if cplan is not None:
+                                if fused is None:
+                                    fused = {}
+                                    self._jt_heur_fused = fused
+                                cplans = fused.get(_C_PLANS_KEY)
+                                if cplans is None:
+                                    cplans = []
+                                    fused[_C_PLANS_KEY] = cplans
+                                if len(cplans) >= 16:
+                                    cplans.pop()
+                                cplans.insert(0, cplan)
+                            elif _compile_heur_fused is not None:
                                 if fused is None:
                                     fused = {}
                                     self._jt_heur_fused = fused
@@ -573,7 +608,6 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
         Heur.run = _fast_heur_run
         Heur._jt_fast_heuristics = True
 
-    AT = getattr(at_mod, "Autotuner", None)
     if AT is not None and not getattr(AT, "_jt_fast_autotuner", False):
         orig_at_run = AT.run
         _dtype_id_cache = _AUTOTUNER_DTYPE_ID_CACHE
@@ -652,25 +686,28 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
 
         _try_ufd_bkey = getattr(_backend, "_try_ultra_fast_direct_bkey", None) if _backend is not None else None
         _compile_at_fused = getattr(_backend, "_compile_at_fused_fn", None) if _backend is not None else None
+        _compile_at_c = getattr(_backend, "_compile_at_c_plan", None) if _backend is not None else None
         _cfg_fp = getattr(_backend, "_triton_cfg_fingerprint", None) if _backend is not None else None
         _get_fast_mod = getattr(_backend, "_fast_launcher", None) if _backend is not None else None
         _get_hot_hooks = getattr(_backend, "_get_hot_hooks", None) if _backend is not None else None
 
         def _fast_at_run(self, *args, **kwargs):
-            fused = getattr(self, "_jt_fused_plans", None)
+            fused = self.__dict__.get("_jt_fused_plans")
+            if fused is not None:
+                cplans = fused.get(_C_PLANS_KEY)
+                if cplans is not None:
+                    disp = _dispatch_box[0]
+                    if disp is not None and disp(cplans, self, args, kwargs):
+                        return None
             kw_keys = tuple(kwargs) if kwargs else ()
-            if fused is not None and kw_keys:
+            if fused and kw_keys:
                 flist = fused.get((len(args), kw_keys))
                 if flist is not None:
-                    if len(flist) == 1:
-                        if flist[0](self, args, kwargs):
+                    for fi, ffn in enumerate(flist):
+                        if ffn(self, args, kwargs):
+                            if fi > 1:
+                                flist[0], flist[fi] = flist[fi], flist[0]
                             return None
-                    else:
-                        for fi, ffn in enumerate(flist):
-                            if ffn(self, args, kwargs):
-                                if fi > 1:
-                                    flist[0], flist[fi] = flist[fi], flist[0]
-                                return None
             cache = self.cache
             if len(self.configs) > 1 and cache:
                 plans = getattr(self, "_jt_key_builders", None)
@@ -727,7 +764,7 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                             fn = self.fn
                             hot_cache = getattr(fn, "_jt_hot_direct_cache", None)
                             if hot_cache and all_kw.get("ir_override") is None:
-                                caller_kw_snap = dict(kwargs) if _compile_at_fused is not None else None
+                                caller_kw_snap = dict(kwargs) if (_compile_at_c is not None or _compile_at_fused is not None) else None
                                 grid = kwargs.pop("grid", None)
                                 warmup = kwargs.pop("warmup", False)
                                 if grid is not None and not warmup:
@@ -741,7 +778,23 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                                             bkeys[mk] = bkey
                                     matched_desc = _try_ufd_bkey(fn, args, kwargs, grid, hot_cache, bkey) if _try_ufd_bkey is not None else None
                                     if matched_desc is not None:
-                                        if _compile_at_fused is not None and caller_kw_snap is not None:
+                                        cplan = None
+                                        if _compile_at_c is not None and caller_kw_snap is not None and _get_dispatch() is not None:
+                                            cplan = _compile_at_c(
+                                                self, config, fn, args, caller_kw_snap, kw_keys, all_kw, matched_desc
+                                            )
+                                        if cplan is not None:
+                                            if fused is None:
+                                                fused = {}
+                                                self._jt_fused_plans = fused
+                                            cplans = fused.get(_C_PLANS_KEY)
+                                            if cplans is None:
+                                                cplans = []
+                                                fused[_C_PLANS_KEY] = cplans
+                                            if len(cplans) >= 16:
+                                                cplans.pop()
+                                            cplans.insert(0, cplan)
+                                        elif _compile_at_fused is not None and caller_kw_snap is not None:
                                             if fused is None:
                                                 fused = {}
                                                 self._jt_fused_plans = fused

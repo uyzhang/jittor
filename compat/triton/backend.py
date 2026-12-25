@@ -4450,6 +4450,306 @@ def _compile_heur_fused_fn(heur_obj, jitfn, caller_kw_keys, plan_desc):
     exec(compile("\n".join(lines) + "\n", "<jittor-triton-heur-fused>", "exec"), ns)
     return ns["_heur_fused"]
 
+def _build_c_plan_common(
+    mode, owner, jitfn, caller_args, caller_kw_keys, all_kw, plan_desc,
+):
+    """Build common C FastPlan specification dict, or return None if unsupported."""
+    import sys as _sys
+    (
+        arg_plan, const_checks, var_specs, scalar_specs,
+        is_callable_grid, meta_template, dyn_meta_specs,
+        launch_dev, drv, compile_key, info, params_ref, sig_ref,
+        func_val, bx, shared, n_null_scratch,
+    ) = plan_desc
+    if "grid" not in caller_kw_keys:
+        return None
+    if _IS_ROCM_BACKEND or _IS_ROCM_BACKEND is None:
+        return None
+    if _ENV_DATA is None or _CAPTURE_STATE is None or _JT_GRAPH_CAPTURE_ACTIVE is None:
+        return None
+    fast_mod = _fast_launcher()
+    if fast_mod is None or not hasattr(fast_mod, "make_plan"):
+        return None
+    total_slots = len(arg_plan) + n_null_scratch
+    if total_slots > 256:
+        return None
+
+    var_slot = {}
+    scalar_slot = {}
+    for slot_i, (kind, idx) in enumerate(arg_plan):
+        if kind == "var":
+            var_slot[idx] = slot_i
+        else:
+            scalar_slot[idx] = slot_i
+
+    caller_kw_set = set(caller_kw_keys)
+    all_kw_keys = set(all_kw.keys()) if all_kw else set()
+    checked_kw = {"grid"}
+    if "warmup" in caller_kw_set:
+        checked_kw.add("warmup")
+
+    c_consts = []
+    const_by_loc = {}
+    for is_kw, key, expected in const_checks:
+        if mode == 0:
+            if is_kw and key in all_kw_keys and key not in caller_kw_set:
+                continue
+            if is_kw and key not in caller_kw_set:
+                return None
+        else:
+            if not is_kw or key not in caller_kw_set:
+                return None
+        c_consts.append((bool(is_kw), key, expected))
+        const_by_loc[(bool(is_kw), key)] = expected
+        if is_kw:
+            checked_kw.add(key)
+
+    c_vars = []
+    var_by_loc = set()
+    for vi, (is_kw, key, vtype, exp_dt, exp_align) in enumerate(var_specs):
+        if mode == 0:
+            if is_kw and key not in caller_kw_set:
+                return None
+        else:
+            if not is_kw or key not in caller_kw_set:
+                return None
+        if vi not in var_slot:
+            return None
+        al_i = -1 if exp_align is None else (1 if exp_align else 0)
+        c_vars.append((bool(is_kw), key, vtype, exp_dt, al_i, var_slot[vi]))
+        var_by_loc.add((bool(is_kw), key))
+        if is_kw:
+            checked_kw.add(key)
+
+    c_scalars = []
+    for si, (is_kw, key, sig, exp_type, exp_div16, int_lo, int_hi, excl_lo, excl_hi) in enumerate(scalar_specs):
+        if si not in scalar_slot:
+            return None
+        if mode == 0 and is_kw and key in all_kw_keys and key not in caller_kw_set:
+            is_kw_mode = 2
+            key_or_idx = 0
+            const_val = all_kw[key]
+        else:
+            if mode == 0:
+                if is_kw and key not in caller_kw_set:
+                    return None
+            else:
+                if not is_kw or key not in caller_kw_set:
+                    return None
+            is_kw_mode = 1 if is_kw else 0
+            key_or_idx = key
+            const_val = None
+            if is_kw:
+                checked_kw.add(key)
+        if exp_type is int:
+            et_i = 0
+        elif exp_type is float:
+            et_i = 1
+        elif exp_type is bool:
+            et_i = 2
+        else:
+            return None
+        if sig in _I32_SIGS:
+            pk_i = 0
+        elif sig in _I64_SIGS:
+            pk_i = 1
+        elif sig == "fp32":
+            pk_i = 2
+        elif sig == "fp64":
+            pk_i = 3
+        else:
+            return None
+        div16_i = -1 if exp_div16 is None else (1 if exp_div16 else 0)
+        has_bounds = int_lo is not None
+        is_u64 = False
+        u64_lo = 0
+        c_int_lo = 0
+        c_int_hi_incl = 0
+        if has_bounds:
+            if int_hi > ((1 << 63) - 1):
+                is_u64 = True
+                u64_lo = int(int_lo)
+            else:
+                c_int_lo = int(int_lo)
+                c_int_hi_incl = int(int_hi) - 1
+        has_excl = excl_lo is not None
+        c_excl_lo = int(excl_lo) if has_excl else 0
+        c_excl_hi_incl = (int(excl_hi) - 1) if has_excl else 0
+        c_scalars.append((
+            is_kw_mode, key_or_idx, const_val, et_i, pk_i, div16_i,
+            has_bounds, is_u64, u64_lo, c_int_lo, c_int_hi_incl,
+            has_excl, c_excl_lo, c_excl_hi_incl, scalar_slot[si],
+        ))
+
+    dyn_meta = []
+    meta_clean = None
+    if is_callable_grid:
+        dyn_names = set()
+        for pname, ref in dyn_meta_specs:
+            if ref.startswith("_v"):
+                dyn_meta.append((pname, True, int(ref[2:])))
+            elif ref.startswith("_s"):
+                dyn_meta.append((pname, False, int(ref[2:])))
+            else:
+                return None
+            dyn_names.add(pname)
+        meta_clean = {k: v for k, v in meta_template.items() if k not in dyn_names}
+
+    jt_cur_dev, sync_fn, preserve_fn = _get_hot_hooks()
+    spec = {
+        "mode": mode,
+        "n_pos": len(caller_args),
+        "n_kw": len(caller_kw_keys),
+        "has_warmup_kw": "warmup" in caller_kw_set,
+        "is_callable_grid": bool(is_callable_grid),
+        "bmod_dict": _sys.modules[__name__].__dict__,
+        "env_data": _ENV_DATA,
+        "bscope": _batch_scope,
+        "cs": _CAPTURE_STATE,
+        "gcap": _JT_GRAPH_CAPTURE_ACTIVE,
+        "scap": _JT_STATE_CAPTURE_ACTIVE,
+        "jt_cur_dev": jt_cur_dev,
+        "sync_fn": sync_fn,
+        "preserve_fn": preserve_fn,
+        "jt_flags": _get_jt().flags,
+        "def_compile": _DEFAULT_COMPILE,
+        "def_drv": _DEFAULT_DRIVER,
+        "def_guard": _DEFAULT_GUARD_ENABLED,
+        "def_stats": _DEFAULT_STATS_ON,
+        "jitfn": jitfn,
+        "owner_cls": type(owner),
+        "compile_cache": _COMPILE_CACHE,
+        "compile_key": compile_key,
+        "info": info,
+        "driver_insts": _Driver._insts,
+        "drv": drv,
+        "params_ref": params_ref,
+        "sig_ref": sig_ref,
+        "launch_dev": int(launch_dev),
+        "err_cls": JittorTritonError,
+        "func_val": int(func_val),
+        "bx": int(bx),
+        "shared": int(shared),
+        "stream": int(_CUDA_STREAM_PER_THREAD),
+        "total_slots": total_slots,
+        "n_null_scratch": int(n_null_scratch),
+        "const_checks": c_consts,
+        "var_specs": c_vars,
+        "scalar_specs": c_scalars,
+        "dyn_meta": dyn_meta,
+    }
+    if meta_clean is not None:
+        spec["meta_template"] = meta_clean
+    return fast_mod, spec, checked_kw, const_by_loc, var_by_loc
+
+
+def _compile_at_c_plan(at_obj, config, jitfn, caller_args, caller_kwargs, caller_kw_keys, all_kw, plan_desc):
+    """Compile a C FastPlan for Autotuner -> cuLaunchKernel; returns None if ineligible."""
+    global _TRITON_CONFIG_ALL_KWARGS
+    cfg_cls = type(config)
+    if _TRITON_CONFIG_ALL_KWARGS is None:
+        if cfg_cls.__name__ == "Config" and cfg_cls.__module__.endswith(".autotuner"):
+            _TRITON_CONFIG_ALL_KWARGS = cfg_cls.all_kwargs
+    if _TRITON_CONFIG_ALL_KWARGS is None or cfg_cls.all_kwargs is not _TRITON_CONFIG_ALL_KWARGS:
+        return None
+    if getattr(config, "pre_hook", None) is not None or getattr(config, "ir_override", None) is not None:
+        return None
+    ckw = getattr(config, "kwargs", None)
+    if type(ckw) is not dict:
+        return None
+    _scalar_ok = (int, float, bool, str, type(None))
+    for k, v in ckw.items():
+        if type(k) is not str or type(v) not in _scalar_ok:
+            return None
+    cfg_attrs = []
+    for attr in ("num_warps", "num_ctas", "num_stages", "maxnreg"):
+        av = getattr(config, attr, None)
+        if type(av) not in _scalar_ok:
+            return None
+        cfg_attrs.append((attr, av))
+
+    built = _build_c_plan_common(0, at_obj, jitfn, caller_args, caller_kw_keys, all_kw, plan_desc)
+    if built is None:
+        return None
+    fast_mod, spec, checked_kw, const_by_loc, var_by_loc = built
+
+    arg_names = at_obj.arg_names
+    pos_limit = min(len(caller_args), len(arg_names))
+    arg_set = set(arg_names)
+    loc = {}
+    for i in range(pos_limit):
+        loc[arg_names[i]] = (False, i)
+    for k in caller_kw_keys:
+        if k in arg_set:
+            loc[k] = (True, k)
+    seen = set()
+    ordered_locs = []
+    for i in range(pos_limit):
+        name = arg_names[i]
+        seen.add(name)
+        ordered_locs.append(loc[name])
+    for k in caller_kw_keys:
+        if k in arg_set and k not in seen:
+            seen.add(k)
+            ordered_locs.append((True, k))
+    key_locs = [loc[k] for k in at_obj.keys if k in loc]
+
+    _scalar_types = (int, float, bool, str, type(None))
+    extra_at = []
+    at_key_elems = []
+    all_key_const = True
+    for is_kw, k in key_locs:
+        lk = (bool(is_kw), k)
+        if lk in const_by_loc:
+            at_key_elems.append((True, const_by_loc[lk]))
+        else:
+            all_key_const = False
+            at_key_elems.append((False, bool(is_kw), k))
+            if is_kw:
+                checked_kw.add(k)
+    for is_kw, k in ordered_locs:
+        sample = caller_kwargs[k] if is_kw else caller_args[k]
+        ts = type(sample)
+        if ts in _scalar_types:
+            extra_at.append((bool(is_kw), k, 0))
+            if is_kw:
+                checked_kw.add(k)
+        elif hasattr(sample, "dtype"):
+            at_key_elems.append((True, str(sample.dtype)))
+            if (bool(is_kw), k) not in var_by_loc:
+                extra_at.append((bool(is_kw), k, 1, ts, sample.dtype))
+                if is_kw:
+                    checked_kw.add(k)
+        else:
+            return None
+
+    spec["extra_kw_keys"] = [k for k in caller_kw_keys if k not in checked_kw]
+    spec["exp_cfg"] = config
+    spec["exp_cfg_cls"] = cfg_cls
+    spec["orig_all_kw"] = _TRITON_CONFIG_ALL_KWARGS
+    spec["exp_ckw"] = ckw
+    spec["cfg_attrs"] = cfg_attrs
+    spec["cfg_kw_checks"] = list(ckw.items())
+    spec["extra_at"] = extra_at
+    if all_key_const:
+        spec["static_at_key"] = tuple(el[1] for el in at_key_elems)
+        spec["at_key_elems"] = []
+    else:
+        spec["static_at_key"] = None
+        spec["at_key_elems"] = at_key_elems
+    return fast_mod.make_plan(spec)
+
+
+def _compile_heur_c_plan(heur_obj, jitfn, caller_kw_keys, plan_desc):
+    """Compile a C FastPlan for Heuristics -> JITFunction direct launch."""
+    built = _build_c_plan_common(1, heur_obj, jitfn, (), caller_kw_keys, None, plan_desc)
+    if built is None:
+        return None
+    fast_mod, spec, checked_kw, _, _ = built
+    spec["extra_kw_keys"] = [k for k in caller_kw_keys if k not in checked_kw]
+    return fast_mod.make_plan(spec)
+
+
 def _get_hot_hooks():
     global _JT_HOT_CUR_DEV, _JT_HOT_SYNC, _JT_HOT_PRESERVE
     if _JT_HOT_CUR_DEV is None:
